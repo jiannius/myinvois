@@ -4,6 +4,31 @@ namespace Jiannius\Myinvois\Helpers;
 
 class UBL
 {
+    /** LHDN's maximum length of a line description (invoice v1.1) */
+    public const MAX_DESCRIPTION_LENGTH = 300;
+
+    /**
+     * Refuse a line description MyInvois does not allow, counted as it is sent (sanitized).
+     * It is never cut: the wording of an invoice is not the package's to change.
+     *
+     * @throws \InvalidArgumentException
+     */
+    public static function assertDescriptionLengths(iterable $documents) : void
+    {
+        foreach ($documents as $document) {
+            foreach (collect(data_get($document, 'line_items', []))->values() as $i => $item) {
+                $length = mb_strlen((string) self::sanitize(data_get($item, 'description')), 'UTF-8');
+
+                if ($length > self::MAX_DESCRIPTION_LENGTH) {
+                    throw new \InvalidArgumentException(sprintf(
+                        'Line %d of %s has a description of %d characters. MyInvois allows at most %d.',
+                        $i + 1, data_get($document, 'number'), $length, self::MAX_DESCRIPTION_LENGTH,
+                    ));
+                }
+            }
+        }
+    }
+
     /**
      * Determine whether a document is a consolidated e-invoice.
      *

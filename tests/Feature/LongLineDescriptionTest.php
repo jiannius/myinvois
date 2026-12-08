@@ -326,7 +326,8 @@ class LongLineDescriptionTest extends TestCase
     {
         $a = Order::create();
         $b = Order::create();
-        [$first, $second] = ['A'.$this->long(), 'B'.$this->long()];
+        // they differ in the first character, so their cut numbers differ too
+        [$first, $second] = ['A'.mb_substr($this->long(), 1), 'B'.mb_substr($this->long(), 1)];
         $this->timedOut([$first => $a, $second => $b], $this->consolidated($first, $second));
 
         // attempts recorded with whole descriptions, rows saved unlinked (no forParents)

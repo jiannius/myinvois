@@ -129,6 +129,7 @@ class MyinvoisFake extends Myinvois
         $this->postStarted = false;
 
         $this->assertParentsCover($documents);
+        UBL::assertDescriptionLengths($documents);
 
         // the same in-flight lock + SUBMITTED / VALID refusal as the real client
         $preprod = (bool) $this->getSettings('preprod');

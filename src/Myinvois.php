@@ -278,6 +278,8 @@ class Myinvois
 
         if (! $documents) throw new \InvalidArgumentException('No documents to submit');
 
+        UBL::assertDescriptionLengths($documents);
+
         $parents = array_filter(collect($parents)->all(), fn ($parent) => $parent instanceof Model);
         $entries = ParentRows::resolve($documents, $parents);
         $missing = ParentRows::missing($entries);
@@ -1098,6 +1100,7 @@ class Myinvois
             throw_if(!$pkey || !$cert, \Exception::class, 'Missing private key / certificate');
 
             $this->assertParentsCover($documents);
+            UBL::assertDescriptionLengths($documents);
         }
         catch (\Throwable $e) {
             // a definite failure before anything is sent: a lock the caller (a queue job)
