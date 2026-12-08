@@ -499,16 +499,24 @@ class UBL
     {
         $data = collect($data)->map(fn ($val) => self::sanitize($val))->toArray();
 
-        $schema = collect([
-            'PostalAddress.0.AddressLine.0.Line.0._' => data_get($data, 'address_line_1') ?? 'NA',
-            'PostalAddress.0.AddressLine.1.Line.0._' => data_get($data, 'address_line_2') ?? '',
-            'PostalAddress.0.AddressLine.2.Line.0._' => data_get($data, 'address_line_3') ?? '',
+        // AddressLine must stay a JSON list, so the filled lines take consecutive positions;
+        // the first is mandatory, 'NA' when address_line_1 is blank
+        $filled = fn ($line) => (string) $line !== '';
+        $first = data_get($data, 'address_line_1');
+        $lines = [
+            $filled($first) ? $first : 'NA',
+            ...array_filter([data_get($data, 'address_line_2'), data_get($data, 'address_line_3')], $filled),
+        ];
+
+        $schema = collect($lines)->mapWithKeys(fn ($line, $i) => ["PostalAddress.0.AddressLine.$i.Line.0._" => $line]);
+
+        $schema = $schema->merge(collect([
             'PostalAddress.0.CityName.0._' => data_get($data, 'city') ?? '',
             'PostalAddress.0.PostalZone.0._' => data_get($data, 'postcode') ?? '',
             'PostalAddress.0.CountrySubentityCode.0._' => data_get($data, 'state')
                 ? (Code::states()->value(data_get($data, 'state')) ?? data_get($data, 'state'))
                 : Code::states()->value('Not Applicable'),
-        ])->filter();
+        ])->filter());
 
         if ($country = Code::countries()->value(data_get($data, 'country'))) {
             $schema->put('PostalAddress.0.Country.0.IdentificationCode.0._', $country);
