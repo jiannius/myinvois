@@ -10,6 +10,7 @@ use Illuminate\Support\Str;
 use Jiannius\Myinvois\Helpers\UBL;
 use Jiannius\Myinvois\Models\MyinvoisDocument;
 use Jiannius\Myinvois\Myinvois;
+use Jiannius\Myinvois\Support\ParentRows;
 use Jiannius\Myinvois\Support\SubmissionLock;
 use PHPUnit\Framework\Assert as PHPUnit;
 
@@ -397,7 +398,7 @@ class MyinvoisFake extends Myinvois
                     $created->push($model::create([
                         'document_uuid' => data_get($data, 'uuid'),
                         'submission_uid' => $submissionUid,
-                        'document_number' => data_get($lineItem, 'description'),
+                        'document_number' => ParentRows::rowNumber(data_get($lineItem, 'description')),
                         'consolidate_number' => data_get($document, 'number'),
                         'status' => $this->pollStatus ? 'submitted' : $this->status,
                         'is_preprod' => $this->getSettings('preprod'),

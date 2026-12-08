@@ -464,11 +464,24 @@ class SubmitAttempts
      */
     protected function link(Collection $rows, Collection $group) : void
     {
+        // one slot per row an attempt recorded: long descriptions that cut to the same number
+        // may belong to different parents, so each slot takes one row
+        $slots = $group->flatMap(fn ($attempt) => array_map(
+            fn ($number) => ['number' => ParentRows::rowNumber($number), 'attempt' => $attempt],
+            (array) $attempt->row_numbers,
+        ))->all();
+
         foreach ($rows as $row) {
             if ($row->parent_id !== null) continue;
 
-            $attempt = $group->first(fn ($attempt) => in_array($row->document_number, (array) $attempt->row_numbers, true))
-                ?? ($group->count() === 1 ? $group->first() : null);
+            $number = ParentRows::rowNumber($row->document_number);
+            $matches = array_filter($slots, fn ($slot) => $slot['number'] === $number);
+            $index = array_key_first($matches);
+
+            $attempt = $index !== null ? $slots[$index]['attempt'] : ($group->count() === 1 ? $group->first() : null);
+
+            // the last slot of a number stays, for more rows than were recorded
+            if (count($matches) > 1) unset($slots[$index]);
 
             if ($attempt) $row->update(['parent_type' => $attempt->parent_type, 'parent_id' => $attempt->parent_id]);
         }
@@ -619,9 +632,10 @@ class SubmitAttempts
 
         foreach ($group as $attempt) {
             foreach ((array) ($attempt->row_numbers ?: [$number]) as $rowNumber) {
-                $rowNumber = $consolidated ? $rowNumber : $number;
+                // cut here too: an attempt recorded before v1.8.1 holds whole descriptions
+                $rowNumber = ParentRows::rowNumber($consolidated ? $rowNumber : $number);
 
-                $row = $existing->first(fn ($row) => $row->document_number === $rowNumber
+                $row = $existing->first(fn ($row) => ParentRows::rowNumber($row->document_number) === $rowNumber
                     && ($row->parent_id === null || ($row->parent_type === $attempt->parent_type && (string) $row->parent_id === $attempt->parent_id)));
 
                 if ($row) {

@@ -779,7 +779,7 @@ class SubmitDocuments implements ShouldBeEncrypted, ShouldQueue
      */
     protected function referencesFor(array $numbers) : array
     {
-        $numbers = array_map('strval', $numbers);
+        $numbers = array_map(fn ($number) => (string) ParentRows::rowNumber($number), $numbers);
 
         return collect($this->entries())
             ->filter(fn ($entry) => in_array((string) $entry['row'], $numbers, true) || in_array((string) $entry['document'], $numbers, true))
@@ -793,7 +793,7 @@ class SubmitDocuments implements ShouldBeEncrypted, ShouldQueue
     /**
      * The parent reference of every row of the job's documents.
      *
-     * @return array<int, array{document: ?string, row: ?string, key: ?string, parent: mixed}>
+     * @return array<int, array{document: ?string, row: ?string, line: ?string, key: ?string, parent: mixed}>
      */
     protected function entries() : array
     {
@@ -804,7 +804,7 @@ class SubmitDocuments implements ShouldBeEncrypted, ShouldQueue
             // an ambiguous payload (queued before keys were checked): every parent given, so
             // an announcement still says which parents it is about
             return collect($this->parents)
-                ->map(fn ($reference, $key) => ['document' => (string) $key, 'row' => (string) $key, 'key' => (string) $key, 'parent' => $reference])
+                ->map(fn ($reference, $key) => ['document' => (string) $key, 'row' => ParentRows::rowNumber($key), 'line' => (string) $key, 'key' => (string) $key, 'parent' => $reference])
                 ->values()
                 ->all();
         }

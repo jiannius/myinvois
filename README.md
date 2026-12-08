@@ -184,6 +184,8 @@ $result = app('myinvois')->submitDocuments([
 
 When **every** line item across all submitted documents has only classification code `004`, the SDK treats it as a consolidated submission and creates one `myinvois_documents` row per **line item** (using `description` as `document_number` and the parent invoice number as `consolidate_number`), rather than one row per document.
 
+`document_number` holds 255 characters, so a longer description is **stored cut** to its first 255 (the XML/JSON sent to MyInvois keeps the whole description). The row, `Myinvois::rowNumbers()` and the events' `documentNumbers` all carry the cut value: if you look a row up by description, use `mb_substr($description, 0, 255)`. Parent keys are still the whole description. LHDN's own limit for a line description is [300 characters](https://sdk.myinvois.hasil.gov.my/documents/invoice-v1-1/), which the package does not enforce.
+
 To link a consolidated document's rows to a parent (`forParents()` / `queueSubmission()`), key the parent by the **document number**: that parent then owns every line's row. Keying each line by its `description` still works, but only when that description names nothing else in the batch. If two documents both have an "Audit Services" line, or a line is named like another document's number, the call throws `InvalidArgumentException` before anything is sent, instead of linking a row to the wrong parent.
 
 ### Failure handling
@@ -475,7 +477,7 @@ The SDK accepts a flat array shape (translated internally to UBL). Below is the 
         'msic_code' => '46510',           // required
         'msic_description' => '...',      // required
         'address_line_1' => '...',        // required
-        'address_line_2' => '...',
+        'address_line_2' => '...',        // blank lines are skipped, so a line 3 is then sent (and restored) as line 2
         'address_line_3' => '...',
         'postcode' => '50480',
         'city' => 'Kuala Lumpur',         // required
