@@ -144,6 +144,39 @@ class UblSubschemaTest extends TestCase
     }
 
     #[Test]
+    public function tax_total_across_tax_types_is_rounded_to_2dp() : void
+    {
+        // each pair adds up to a float like 272.84000000000003
+        foreach ([
+            [262.54, 10.3, '272.84'],
+            [145.5, 127.34, '272.84'],
+            [0.1, 0.2, '0.3'],
+            ['262.54', '10.30', '272.84'],
+        ] as [$sales, $service, $expected]) {
+            $out = UBL::getDocumentTaxesSubschema([
+                ['code' => '01', 'amount' => $sales, 'taxable_amount' => 100],
+                ['code' => '02', 'amount' => $service, 'taxable_amount' => 100],
+            ], 'MYR');
+
+            $this->assertSame($expected, json_encode($out['TaxTotal.0.TaxAmount.0._']));
+            $this->assertSame($sales, $out['TaxTotal.0.TaxSubtotal.0.TaxAmount.0._']);
+            $this->assertSame($service, $out['TaxTotal.0.TaxSubtotal.1.TaxAmount.0._']);
+        }
+    }
+
+    #[Test]
+    public function single_tax_type_total_is_unchanged() : void
+    {
+        foreach ([272.84, 0.1, 30] as $amount) {
+            $out = UBL::getDocumentTaxesSubschema([
+                ['code' => '01', 'amount' => $amount, 'taxable_amount' => 100],
+            ], 'MYR');
+
+            $this->assertSame($amount, $out['TaxTotal.0.TaxAmount.0._']);
+        }
+    }
+
+    #[Test]
     public function taxes_emit_fixed_rate_unit_measures() : void
     {
         $out = UBL::getDocumentTaxesSubschema([[
