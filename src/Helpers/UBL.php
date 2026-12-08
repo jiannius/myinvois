@@ -356,7 +356,8 @@ class UBL
         $charges = data_get($data, 'charges', []);
         $discounts = data_get($data, 'discounts', []);
         $currency = data_get($data, 'currency');
-        $items = collect($charges)->concat(
+        // values(): concat() keeps the first list's keys, and a gap would send an object
+        $items = collect($charges)->values()->concat(
             collect($discounts)->map(fn ($discount) => [...$discount, 'is_discount' => true])
         );
 
@@ -449,7 +450,7 @@ class UBL
                 data_set($schema, 'Invoice.0.InvoiceLine.'.$i.'.Item.0.CommodityClassification.0.ItemClassificationCode.0.listID', 'CLASS');
             }
             else {
-                foreach (collect(data_get($item, 'classifications'))->concat(
+                foreach (collect(data_get($item, 'classifications'))->values()->concat(
                     collect(data_get($item, 'tariffs'))->map(fn ($tariff) => [...$tariff, 'is_tariff' => true])
                 ) as $j => $classification) {
                     $isTariff = data_get($classification, 'is_tariff');
@@ -572,6 +573,9 @@ class UBL
      */
     public static function getDocumentTaxesSubschema($taxes, $currency)
     {
+        // values(): a gap in the caller's keys would send TaxSubtotal as an object
+        $taxes = collect($taxes)->values()->all();
+
         if (!$taxes) {
             $taxes = [[
                 'code' => Code::taxes()->value('Not Applicable'),
