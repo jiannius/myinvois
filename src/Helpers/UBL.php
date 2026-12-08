@@ -4,6 +4,42 @@ namespace Jiannius\Myinvois\Helpers;
 
 class UBL
 {
+    /** LHDN's maximum length of a line description (invoice v1.1) */
+    public const MAX_DESCRIPTION_LENGTH = 300;
+
+    /**
+     * Refuse a line description MyInvois does not allow. It is never cut: the wording of an
+     * invoice is not the package's to change.
+     *
+     * @throws \InvalidArgumentException
+     */
+    public static function assertDescriptionLengths(iterable $documents) : void
+    {
+        foreach ($documents as $document) {
+            foreach (collect(data_get($document, 'line_items', []))->values() as $i => $item) {
+                $error = self::getDescriptionLengthError(data_get($item, 'description'), $i + 1, data_get($document, 'number'));
+
+                if ($error) throw new \InvalidArgumentException($error);
+            }
+        }
+    }
+
+    /**
+     * What is wrong with the length of a line's description, counted as it is sent
+     * (sanitized), or null. The validator and the submission both say it this way.
+     */
+    public static function getDescriptionLengthError($description, int $line, $number = null) : ?string
+    {
+        $length = mb_strlen((string) self::sanitize($description), 'UTF-8');
+
+        if ($length <= self::MAX_DESCRIPTION_LENGTH) return null;
+
+        return sprintf(
+            'Line %d%s has a description of %d characters. MyInvois allows at most %d.',
+            $line, $number ? " of $number" : '', $length, self::MAX_DESCRIPTION_LENGTH,
+        );
+    }
+
     /**
      * Determine whether a document is a consolidated e-invoice.
      *
@@ -203,11 +239,14 @@ class UBL
 
         if (!$refs) return $schema;
 
-        foreach ($refs as $i => $ref) {
+        // counts only the references written: a gap would send the list as a JSON object
+        $i = 0;
+
+        foreach ($refs as $ref) {
             $type = self::sanitize(data_get($ref, 'type'));
             $value = self::sanitize(data_get($ref, 'value'));
 
-            if (!$type || !$value) continue;
+            if (!$type || !$value || !in_array($type, ['CUSTOMS', 'INCOTERMS', 'FTA'], true)) continue;
 
             if ($type === 'CUSTOMS') {
                 data_set($schema, 'Invoice.0.AdditionalDocumentReference.'.$i.'.DocumentType.0._', 'CustomsImportForm');
@@ -221,6 +260,8 @@ class UBL
                 data_set($schema, 'Invoice.0.AdditionalDocumentReference.'.$i.'.ID.0._', 'FTA');
                 data_set($schema, 'Invoice.0.AdditionalDocumentReference.'.$i.'.DocumentDescription.0._', $value);
             }
+
+            $i++;
         }
 
         return $schema;
@@ -315,7 +356,8 @@ class UBL
         $charges = data_get($data, 'charges', []);
         $discounts = data_get($data, 'discounts', []);
         $currency = data_get($data, 'currency');
-        $items = collect($charges)->concat(
+        // values(): concat() keeps the first list's keys, and a gap would send an object
+        $items = collect($charges)->values()->concat(
             collect($discounts)->map(fn ($discount) => [...$discount, 'is_discount' => true])
         );
 
@@ -384,7 +426,8 @@ class UBL
         $currency = data_get($data, 'currency');
         $isConsolidated = self::isConsolidated($data);
 
-        foreach (data_get($data, 'line_items', []) as $i => $item) {
+        // values(): gaps in the caller's keys (a filtered collection) would send an object
+        foreach (collect(data_get($data, 'line_items', []))->values() as $i => $item) {
             data_set($schema, 'Invoice.0.InvoiceLine.'.$i.'.ID.0._', (string) str($i + 1)->padLeft(3, '0'));
             data_set($schema, 'Invoice.0.InvoiceLine.'.$i.'.InvoicedQuantity.0._', data_get($item, 'qty'));
 
@@ -407,7 +450,7 @@ class UBL
                 data_set($schema, 'Invoice.0.InvoiceLine.'.$i.'.Item.0.CommodityClassification.0.ItemClassificationCode.0.listID', 'CLASS');
             }
             else {
-                foreach (collect(data_get($item, 'classifications'))->concat(
+                foreach (collect(data_get($item, 'classifications'))->values()->concat(
                     collect(data_get($item, 'tariffs'))->map(fn ($tariff) => [...$tariff, 'is_tariff' => true])
                 ) as $j => $classification) {
                     $isTariff = data_get($classification, 'is_tariff');
@@ -499,16 +542,22 @@ class UBL
     {
         $data = collect($data)->map(fn ($val) => self::sanitize($val))->toArray();
 
-        $schema = collect([
-            'PostalAddress.0.AddressLine.0.Line.0._' => data_get($data, 'address_line_1') ?? 'NA',
-            'PostalAddress.0.AddressLine.1.Line.0._' => data_get($data, 'address_line_2') ?? '',
-            'PostalAddress.0.AddressLine.2.Line.0._' => data_get($data, 'address_line_3') ?? '',
+        // AddressLine must stay a JSON list, so the filled lines take consecutive positions.
+        // 'NA' only when there are none: LHDN expects no other address lines beside it.
+        $lines = array_values(array_filter(
+            [data_get($data, 'address_line_1'), data_get($data, 'address_line_2'), data_get($data, 'address_line_3')],
+            fn ($line) => (string) $line !== '',
+        )) ?: ['NA'];
+
+        $schema = collect($lines)->mapWithKeys(fn ($line, $i) => ["PostalAddress.0.AddressLine.$i.Line.0._" => $line]);
+
+        $schema = $schema->merge(collect([
             'PostalAddress.0.CityName.0._' => data_get($data, 'city') ?? '',
             'PostalAddress.0.PostalZone.0._' => data_get($data, 'postcode') ?? '',
             'PostalAddress.0.CountrySubentityCode.0._' => data_get($data, 'state')
                 ? (Code::states()->value(data_get($data, 'state')) ?? data_get($data, 'state'))
                 : Code::states()->value('Not Applicable'),
-        ])->filter();
+        ])->filter());
 
         if ($country = Code::countries()->value(data_get($data, 'country'))) {
             $schema->put('PostalAddress.0.Country.0.IdentificationCode.0._', $country);
@@ -524,6 +573,9 @@ class UBL
      */
     public static function getDocumentTaxesSubschema($taxes, $currency)
     {
+        // values(): a gap in the caller's keys would send TaxSubtotal as an object
+        $taxes = collect($taxes)->values()->all();
+
         if (!$taxes) {
             $taxes = [[
                 'code' => Code::taxes()->value('Not Applicable'),

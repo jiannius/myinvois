@@ -38,6 +38,38 @@ class ValidatorTest extends TestCase
     }
 
     #[Test]
+    public function a_line_description_over_300_characters_fails_naming_the_line() : void
+    {
+        $document = DocumentFixture::invoice();
+        $line = $document['line_items'][0];
+
+        // the line is named by its position, as submitDocuments() names it, not by its key
+        foreach ([[0, 1], [3, 7]] as $keys) {
+            $document['line_items'] = [$keys[0] => $line, $keys[1] => [...$line, 'description' => str_repeat('審', 301)]];
+
+            $v = $this->validate($document);
+
+            $this->assertTrue($v->fails());
+            $this->assertSame(
+                ['line_items.'.$keys[1].'.description' => ['Line 2 of INV-0001 has a description of 301 characters. MyInvois allows at most 300.']],
+                $v->errors()->toArray(),
+            );
+        }
+    }
+
+    #[Test]
+    public function a_line_description_of_300_characters_as_sent_passes() : void
+    {
+        $document = DocumentFixture::invoice();
+        // the spaces around it are trimmed off before sending, so they do not count
+        $document['line_items'][0]['description'] = '  '.str_repeat('審', 300).'  ';
+
+        $v = $this->validate($document);
+
+        $this->assertTrue($v->passes(), $v->errors()->first());
+    }
+
+    #[Test]
     public function it_reports_a_friendly_message_for_a_missing_number() : void
     {
         $v = $this->validate(DocumentFixture::invoice(['number' => null]));

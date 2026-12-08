@@ -38,7 +38,18 @@ class Validator
             'taxes.*.name' => 'sometimes|required',
             'line_items' => 'required|array|min:1',
             'line_items.*.classifications' => 'required|array|min:1',
-            'line_items.*.description' => 'required',
+            'line_items.*.description' => [
+                'required',
+                function ($attribute, $value, $fail) {
+                    if (!is_scalar($value) && !$value instanceof \Stringable) return;
+
+                    // named by position, as the submission names it, whatever the keys are
+                    $key = explode('.', $attribute)[1];
+                    $line = collect(data_get($this->document, 'line_items'))->keys()->map(fn ($k) => (string) $k)->search($key) + 1;
+
+                    if ($error = UBL::getDescriptionLengthError($value, $line, data_get($this->document, 'number'))) $fail($error);
+                },
+            ],
             'line_items.*.unit_price' => 'required',
             'line_items.*.subtotal' => 'required|numeric',
             // 'line_items.*.subtotal' => data_get($this->document, 'is_consolidate') ? 'required|numeric|max:9999' : 'required|numeric',

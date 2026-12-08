@@ -16,13 +16,27 @@ use Jiannius\Myinvois\Helpers\UBL;
  */
 class ParentRows
 {
+    /** myinvois_documents.document_number is a string(255) */
+    public const MAX_LENGTH = 255;
+
+    /**
+     * A row number as stored: a longer line description is cut to the column, by character,
+     * so an accepted e-invoice is never lost to it. Everything that writes a row number or
+     * compares one goes through here. (Parent keys are the caller's whole descriptions.)
+     */
+    public static function rowNumber($value) : ?string
+    {
+        return $value === null ? null : mb_substr((string) $value, 0, static::MAX_LENGTH, 'UTF-8');
+    }
+
     /**
      * One entry per row (per line item for a consolidated document, duplicates included,
-     * like the rows themselves). `key` / `parent` are null for a row with no parent given.
+     * like the rows themselves). `row` is the stored row number (see rowNumber()), `line`
+     * the same uncut. `key` / `parent` are null for a row with no parent given.
      *
      * @param  iterable<int, array>  $documents  the flat document contract
      * @param  array<string, mixed>  $parents  parent key => model or reference
-     * @return array<int, array{document: ?string, row: ?string, key: ?string, parent: mixed}>
+     * @return array<int, array{document: ?string, row: ?string, line: ?string, key: ?string, parent: mixed}>
      *
      * @throws \InvalidArgumentException when a line key is ambiguous
      */
@@ -39,17 +53,17 @@ class ParentRows
             $number = static::string(data_get($document, 'number'));
 
             if (! UBL::isConsolidated($document)) {
-                $entries[] = ['document' => $number, 'row' => $number, 'key' => $has($number) ? $number : null];
+                $entries[] = ['document' => $number, 'row' => static::rowNumber($number), 'line' => $number, 'key' => $has($number) ? $number : null];
                 continue;
             }
 
-            foreach (data_get($document, 'line_items', []) ?: [] as $line) {
-                $row = static::string(data_get($line, 'description'));
-                $key = $has($number) ? $number : ($has($row) ? $row : null);
+            foreach (data_get($document, 'line_items', []) ?: [] as $item) {
+                $line = static::string(data_get($item, 'description'));
+                $key = $has($number) ? $number : ($has($line) ? $line : null);
 
-                if ($key !== null && $key === $row) $lineOwners[$row][$index] = true;
+                if ($key !== null && $key === $line) $lineOwners[$line][$index] = true;
 
-                $entries[] = ['document' => $number, 'row' => $row, 'key' => $key];
+                $entries[] = ['document' => $number, 'row' => static::rowNumber($line), 'line' => $line, 'key' => $key];
             }
         }
 
@@ -77,7 +91,7 @@ class ParentRows
     {
         return collect($entries)
             ->filter(fn ($entry) => $entry['key'] === null)
-            ->map(fn ($entry) => $entry['row'] ?? $entry['document'])
+            ->map(fn ($entry) => $entry['line'] ?? $entry['document'])
             ->filter()
             ->unique()
             ->values()
