@@ -8,8 +8,8 @@ class UBL
     public const MAX_DESCRIPTION_LENGTH = 300;
 
     /**
-     * Refuse a line description MyInvois does not allow, counted as it is sent (sanitized).
-     * It is never cut: the wording of an invoice is not the package's to change.
+     * Refuse a line description MyInvois does not allow. It is never cut: the wording of an
+     * invoice is not the package's to change.
      *
      * @throws \InvalidArgumentException
      */
@@ -17,16 +17,27 @@ class UBL
     {
         foreach ($documents as $document) {
             foreach (collect(data_get($document, 'line_items', []))->values() as $i => $item) {
-                $length = mb_strlen((string) self::sanitize(data_get($item, 'description')), 'UTF-8');
+                $error = self::getDescriptionLengthError(data_get($item, 'description'), $i + 1, data_get($document, 'number'));
 
-                if ($length > self::MAX_DESCRIPTION_LENGTH) {
-                    throw new \InvalidArgumentException(sprintf(
-                        'Line %d of %s has a description of %d characters. MyInvois allows at most %d.',
-                        $i + 1, data_get($document, 'number'), $length, self::MAX_DESCRIPTION_LENGTH,
-                    ));
-                }
+                if ($error) throw new \InvalidArgumentException($error);
             }
         }
+    }
+
+    /**
+     * What is wrong with the length of a line's description, counted as it is sent
+     * (sanitized), or null. The validator and the submission both say it this way.
+     */
+    public static function getDescriptionLengthError($description, int $line, $number = null) : ?string
+    {
+        $length = mb_strlen((string) self::sanitize($description), 'UTF-8');
+
+        if ($length <= self::MAX_DESCRIPTION_LENGTH) return null;
+
+        return sprintf(
+            'Line %d%s has a description of %d characters. MyInvois allows at most %d.',
+            $line, $number ? " of $number" : '', $length, self::MAX_DESCRIPTION_LENGTH,
+        );
     }
 
     /**
@@ -414,7 +425,8 @@ class UBL
         $currency = data_get($data, 'currency');
         $isConsolidated = self::isConsolidated($data);
 
-        foreach (data_get($data, 'line_items', []) as $i => $item) {
+        // values(): gaps in the caller's keys (a filtered collection) would send an object
+        foreach (collect(data_get($data, 'line_items', []))->values() as $i => $item) {
             data_set($schema, 'Invoice.0.InvoiceLine.'.$i.'.ID.0._', (string) str($i + 1)->padLeft(3, '0'));
             data_set($schema, 'Invoice.0.InvoiceLine.'.$i.'.InvoicedQuantity.0._', data_get($item, 'qty'));
 
