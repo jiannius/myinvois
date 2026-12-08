@@ -42,7 +42,12 @@ Add a `myinvois` section to `config/services.php`:
     // whenever app()->environment() != 'production'.
     'preprod' => env('MYINVOIS_PREPROD'),
 
-    // PEM-encoded private key and X.509 certificate used for XAdES signing
+    // PEM private key and X.509 certificate used for XAdES signing, read from files
+    // (see "Private key and certificate files" below)
+    'private_key_path' => env('MYINVOIS_PRIVATE_KEY_PATH'),
+    'certificate_path' => env('MYINVOIS_CERTIFICATE_PATH'),
+
+    // Or the PEM content itself; ignored when the matching path above is set
     'private_key' => env('MYINVOIS_PRIVATE_KEY'),
     'certificate' => env('MYINVOIS_CERTIFICATE'),
 
@@ -66,6 +71,45 @@ Add a `myinvois` section to `config/services.php`:
     'lookup_pages' => 5,                                    // documents/recent pages (of 100) read by the recovery lookup; at most 12
 ],
 ```
+
+## Private key and certificate files
+
+Keep the key and certificate in files on the server, not as multi-line values in `.env`: a `grep`, a `cut` or a parse error on `.env` prints parts of the key.
+
+```dotenv
+MYINVOIS_PRIVATE_KEY_PATH=/etc/myinvois/private.key
+MYINVOIS_CERTIFICATE_PATH=/etc/myinvois/certificate.pem
+```
+
+Where to keep them:
+
+- **Outside the web root and outside git.** A folder outside the app (like `/etc/myinvois/`) also survives deploys that replace the app folder.
+- **Owned by the user the app runs as, mode `600`** (`chmod 600`, and `700` on the folder). Whatever submits must be able to read them: PHP-FPM for `submitDocuments()` in a request, the queue worker for `queueSubmission()`, and any command of yours that submits.
+- Use **absolute paths**: a relative path resolves differently for a web request and a worker.
+- Each file holds **one PEM block**: the private key (not passphrase protected) in one, the certificate in the other. A certificate file that also contains a private key is refused, because the certificate is embedded in the document sent to LHDN.
+
+How they are used:
+
+- The package reads the files **when it signs**, never in config, so `php artisan config:cache` stores only the paths.
+- **The path wins** when both `private_key_path` and `private_key` are configured (same for the certificate). A file that is missing, unreadable or empty throws a plain `\Exception` naming the setting, before anything is sent; there is no fallback to the value.
+- A value passed to `setPrivateKey()` / `setCertificate()` still wins over the configured path, so apps that sign with per-org keys are not affected. Passing `null` falls back to config.
+- The same two files serve production and preprod, like the value settings.
+
+### Moving from the value settings
+
+1. Add `private_key_path` and `certificate_path` to the `myinvois` section of `config/services.php` (see [Configuration](#configuration)). Without these lines the env variables do nothing.
+2. On each server, copy the PEM files into place with the owner and mode above. If the only copy is in `.env`, write the files from the config as the app user, without printing them:
+
+   ```bash
+   php artisan tinker --execute='umask(0077); file_put_contents("/etc/myinvois/private.key", config("services.myinvois.private_key")); file_put_contents("/etc/myinvois/certificate.pem", config("services.myinvois.certificate"));'
+   openssl pkey -in /etc/myinvois/private.key -noout            # prints nothing when the key is good
+   openssl x509 -in /etc/myinvois/certificate.pem -noout -enddate
+   ```
+
+3. Set the two `*_PATH` variables and delete `MYINVOIS_PRIVATE_KEY` and `MYINVOIS_CERTIFICATE` from `.env`.
+4. Run `php artisan config:cache` (a cached config still holds the old values until you do) and `php artisan queue:restart`.
+
+Check your own code too: anything that reads `config('services.myinvois.private_key')` or `certificate` (for example to decide whether signing is set up) now gets `null`.
 
 ## Quick start
 
@@ -103,8 +147,8 @@ $response = app('myinvois')
 | `setClientSecret($value)` | OAuth2 client secret |
 | `setPreprod($bool)` | Force preprod (true) or production (false). Omit to auto-detect via `app()->environment()`. |
 | `setOnBehalfOf($tin, $brn = null)` | For intermediaries — submit as if logged in as another taxpayer. `$brn` is only used when `$tin` matches the IG-prefix intermediary format. |
-| `setPrivateKey($pem)` | PEM-encoded RSA private key (only needed for `submitDocuments`) |
-| `setCertificate($pem)` | PEM-encoded X.509 certificate (only needed for `submitDocuments`) |
+| `setPrivateKey($pem)` | PEM-encoded RSA private key, as content, not a path (only needed for `submitDocuments`). Wins over the [configured file](#private-key-and-certificate-files). |
+| `setCertificate($pem)` | PEM-encoded X.509 certificate, as content, not a path (only needed for `submitDocuments`). Wins over the [configured file](#private-key-and-certificate-files). |
 | `setConnectTimeout($seconds)` | Seconds to wait to establish the connection (default 10). Overrides `services.myinvois.connect_timeout`. An invalid value (zero, negative, non-numeric) is ignored. |
 | `setTimeout($seconds)` | Seconds to wait for the whole request, token request included (default 60). Overrides `services.myinvois.timeout`. An invalid value (zero, negative, non-numeric) is ignored. |
 | `setFailedCallback(fn)` | Closure invoked when an API call returns a non-2xx response. Receives the `Illuminate\Http\Client\Response`; whatever it returns replaces the original response. |

@@ -6,13 +6,17 @@
 
 Settings cascade: explicit `set*()` → `config('services.myinvois.*')` → preprod auto-enabled outside the `production` environment. The OAuth token is cached per `clientId + onBehalfOf` for 50 minutes, and `callApi()` already honors LHDN's per-endpoint rate limits — don't add your own throttling. Every HTTP call (token and API) has a connect timeout (default 10s) and total timeout (default 60s); override with `setConnectTimeout($seconds)` / `setTimeout($seconds)` or `config('services.myinvois.connect_timeout')` / `config('services.myinvois.timeout')`. Invalid values (zero, negative, non-numeric) from the setter or config are ignored. A timeout throws `MyinvoisUnavailableException`. The status poll inside `submitDocuments()` uses a shorter 15s total timeout (or the configured one if lower); a direct `getSubmission()` call is unaffected.
 
+The signing key and certificate belong in files, not in `.env`: set `services.myinvois.private_key_path` / `certificate_path` (env `MYINVOIS_PRIVATE_KEY_PATH` / `MYINVOIS_CERTIFICATE_PATH`) to absolute paths outside the web root and git, owned by the app user, mode 600, and call neither `setPrivateKey()` nor `setCertificate()`. The files are read when signing, so `config:cache` never holds the content; a missing or unreadable file throws a plain `\Exception` naming the setting. The path wins over the `private_key` / `certificate` config values, which still work; a value passed to a setter wins over the path (per-org keys). Never print or log the key or certificate.
+
 @verbatim
 <code-snippet name="Configure the singleton" lang="php">
 $myinvois = app('myinvois')
     ->setClientId(config('services.myinvois.client_id'))
-    ->setClientSecret(config('services.myinvois.client_secret'))
-    ->setPrivateKey(config('services.myinvois.private_key'))    // PEM string, not a file path
-    ->setCertificate(config('services.myinvois.certificate')); // PEM string, not a file path
+    ->setClientSecret(config('services.myinvois.client_secret'));
+
+// Only for keys that are not in the configured files (e.g. per org)
+$myinvois->setPrivateKey($org->myinvois_private_key)   // PEM string, not a file path
+    ->setCertificate($org->myinvois_certificate);      // PEM string, not a file path
 
 // Optional: act on behalf of another taxpayer (intermediary flow)
 $myinvois->setOnBehalfOf(tin: 'C20880050010', brn: '202301234567');
@@ -344,7 +348,7 @@ The package's repo also keeps a short `docs/lhdn-references.md` with the load-be
 
 ### Preflight checklist when wiring this into a feature
 
-- Configure client id, client secret, private key (PEM string), certificate (PEM string).
+- Configure client id, client secret, and the private key and certificate (file paths in config, or PEM strings).
 - Add `myinvois_status` and `myinvois_preprod_status` (nullable string) columns to the host table.
 - Apply `HasMyinvoisDocument` to the host model.
 - Build a flat document matching `Helpers/Sample.php`.

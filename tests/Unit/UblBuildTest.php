@@ -370,4 +370,16 @@ class UblBuildTest extends TestCase
 
         UBL::build($doc);
     }
+
+    #[Test]
+    public function line_total_after_discount_is_rounded_to_2dp() : void
+    {
+        $document = DocumentFixture::invoice();
+        data_set($document, 'line_items.0.subtotal', 0.3);
+        data_set($document, 'line_items.0.discount.amount', 0.1);
+
+        $amount = data_get(UBL::build($document), 'Invoice.0.InvoiceLine.0.LineExtensionAmount.0._');
+
+        $this->assertSame('0.2', json_encode($amount));
+    }
 }
