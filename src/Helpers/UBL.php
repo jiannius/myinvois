@@ -433,7 +433,7 @@ class UBL
             data_set($schema, 'Invoice.0.InvoiceLine.'.$i.'.ItemPriceExtension.0.Amount.0.currencyID', $currency);
             
             // total excluding tax - subtotal - discount
-            data_set($schema, 'Invoice.0.InvoiceLine.'.$i.'.LineExtensionAmount.0._', data_get($item, 'subtotal') - data_get($item, 'discount.amount', 0));
+            data_set($schema, 'Invoice.0.InvoiceLine.'.$i.'.LineExtensionAmount.0._', self::roundMoney(data_get($item, 'subtotal') - data_get($item, 'discount.amount', 0)));
             data_set($schema, 'Invoice.0.InvoiceLine.'.$i.'.LineExtensionAmount.0.currencyID', $currency);
 
             if (data_get($item, 'discount')) {
@@ -534,7 +534,7 @@ class UBL
         }
 
         $schema = collect();
-        $total = collect($taxes)->sum('amount');
+        $total = self::roundMoney(collect($taxes)->sum('amount'));
 
         $schema->put('TaxTotal.0.TaxAmount.0._', $total);
         $schema->put('TaxTotal.0.TaxAmount.0.currencyID', $currency);
@@ -567,6 +567,15 @@ class UBL
         }
 
         return $schema;
+    }
+
+    /**
+     * Round a computed money value to 2dp, so float noise like 272.84000000000003
+     * never reaches the payload. Integers are already exact and stay integers.
+     */
+    protected static function roundMoney($amount)
+    {
+        return is_float($amount) ? round($amount, 2) : $amount;
     }
 
     /**
