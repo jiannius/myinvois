@@ -632,7 +632,7 @@ class SubmitAttempts
 
         foreach ($group as $attempt) {
             foreach ((array) ($attempt->row_numbers ?: [$number]) as $rowNumber) {
-                // cut here too: an attempt recorded before v1.8.1 holds whole descriptions
+                // cut here too: an attempt recorded before v1.9.0 holds whole descriptions
                 $rowNumber = ParentRows::rowNumber($consolidated ? $rowNumber : $number);
 
                 $row = $existing->first(fn ($row) => ParentRows::rowNumber($row->document_number) === $rowNumber
