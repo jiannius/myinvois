@@ -14,8 +14,12 @@ class CertFixture
 
     public static function make() : array
     {
-        if (static::$cache) return static::$cache;
+        return static::$cache ??= static::generate();
+    }
 
+    /** A new keypair on every call, for tests that need to tell two apart. */
+    public static function generate() : array
+    {
         $config = [
             'digest_alg' => 'sha256',
             'private_key_bits' => 2048,
@@ -42,7 +46,7 @@ class CertFixture
         openssl_x509_export($x509, $certificate);
         openssl_pkey_export($pkey, $privateKey, null, $config);
 
-        return static::$cache = [
+        return [
             'private_key' => $privateKey,
             'certificate' => $certificate,
         ];

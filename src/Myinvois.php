@@ -534,6 +534,8 @@ class Myinvois
             'on_behalf_of' => data_get($this->settings, 'on_behalf_of'),
             'private_key' => data_get($this->settings, 'private_key') ?? config('services.myinvois.private_key'),
             'certificate' => data_get($this->settings, 'certificate') ?? config('services.myinvois.certificate'),
+            'private_key_path' => $this->resolvePemPath('private_key'),
+            'certificate_path' => $this->resolvePemPath('certificate'),
             'preprod' => $preprod,
             'connect_timeout' => $this->resolveTimeout('connect_timeout', static::DEFAULT_CONNECT_TIMEOUT),
             'timeout' => $this->resolveTimeout('timeout', static::DEFAULT_TIMEOUT),
@@ -546,6 +548,54 @@ class Myinvois
         // dd($settings);
 
         return $key ? data_get($settings, $key) : $settings;
+    }
+
+    /**
+     * The file to sign with for 'private_key' or 'certificate', or null to use the value.
+     * config('services.myinvois.<key>_path') wins over the config value, but never over a
+     * set*() value: an app signing per org must not be handed the app-wide file instead.
+     */
+    protected function resolvePemPath(string $key) : ?string
+    {
+        if (data_get($this->settings, $key) !== null) return null;
+
+        $path = config('services.myinvois.'.$key.'_path');
+
+        return is_string($path) && trim($path) !== '' ? $path : null;
+    }
+
+    /**
+     * The PEM to sign with, read from its file when a path is configured. Only called when
+     * signing, so the content never reaches config (or `config:cache`).
+     *
+     * The messages name the setting and never the file content, nor the configured path:
+     * someone may have pasted the key itself into the path variable.
+     *
+     * @throws \Exception
+     */
+    protected function getSigningPem(string $key) : ?string
+    {
+        $path = $this->getSettings($key.'_path');
+
+        if ($path === null) return $this->getSettings($key);
+
+        $setting = 'services.myinvois.'.$key.'_path (MYINVOIS_'.strtoupper($key).'_PATH)';
+
+        // checked before touching the filesystem, whose warnings quote the path
+        throw_if(str_contains($path, '-----BEGIN') || str_contains($path, "\n"), \Exception::class, "$setting must be the path of a file, not its content");
+
+        $pem = @is_file($path) && @is_readable($path) ? @file_get_contents($path) : false;
+
+        throw_if($pem === false, \Exception::class, "The file set in $setting is missing or not readable");
+
+        $pem = trim($pem);
+
+        throw_if($pem === '', \Exception::class, "The file set in $setting is empty");
+
+        // the certificate file's content goes into the signed document sent to LHDN
+        throw_if($key === 'certificate' && str_contains($pem, 'PRIVATE KEY'), \Exception::class, "The file set in $setting holds a private key; it must hold the certificate only");
+
+        return $pem;
     }
 
     /**
@@ -1036,8 +1086,8 @@ class Myinvois
         $this->recovered = [];
 
         try {
-            $pkey = $this->getSettings('private_key');
-            $cert = $this->getSettings('certificate');
+            $pkey = $this->getSigningPem('private_key');
+            $cert = $this->getSigningPem('certificate');
 
             throw_if(!$pkey || !$cert, \Exception::class, 'Missing private key / certificate');
 
