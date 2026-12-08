@@ -203,11 +203,14 @@ class UBL
 
         if (!$refs) return $schema;
 
-        foreach ($refs as $i => $ref) {
+        // counts only the references written: a gap would send the list as a JSON object
+        $i = 0;
+
+        foreach ($refs as $ref) {
             $type = self::sanitize(data_get($ref, 'type'));
             $value = self::sanitize(data_get($ref, 'value'));
 
-            if (!$type || !$value) continue;
+            if (!$type || !$value || !in_array($type, ['CUSTOMS', 'INCOTERMS', 'FTA'], true)) continue;
 
             if ($type === 'CUSTOMS') {
                 data_set($schema, 'Invoice.0.AdditionalDocumentReference.'.$i.'.DocumentType.0._', 'CustomsImportForm');
@@ -221,6 +224,8 @@ class UBL
                 data_set($schema, 'Invoice.0.AdditionalDocumentReference.'.$i.'.ID.0._', 'FTA');
                 data_set($schema, 'Invoice.0.AdditionalDocumentReference.'.$i.'.DocumentDescription.0._', $value);
             }
+
+            $i++;
         }
 
         return $schema;
@@ -499,14 +504,12 @@ class UBL
     {
         $data = collect($data)->map(fn ($val) => self::sanitize($val))->toArray();
 
-        // AddressLine must stay a JSON list, so the filled lines take consecutive positions;
-        // the first is mandatory, 'NA' when address_line_1 is blank
-        $filled = fn ($line) => (string) $line !== '';
-        $first = data_get($data, 'address_line_1');
-        $lines = [
-            $filled($first) ? $first : 'NA',
-            ...array_filter([data_get($data, 'address_line_2'), data_get($data, 'address_line_3')], $filled),
-        ];
+        // AddressLine must stay a JSON list, so the filled lines take consecutive positions.
+        // 'NA' only when there are none: LHDN expects no other address lines beside it.
+        $lines = array_values(array_filter(
+            [data_get($data, 'address_line_1'), data_get($data, 'address_line_2'), data_get($data, 'address_line_3')],
+            fn ($line) => (string) $line !== '',
+        )) ?: ['NA'];
 
         $schema = collect($lines)->mapWithKeys(fn ($line, $i) => ["PostalAddress.0.AddressLine.$i.Line.0._" => $line]);
 

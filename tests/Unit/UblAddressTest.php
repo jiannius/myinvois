@@ -9,13 +9,15 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 
 /**
- * jiannius/myinvois#23: AddressLine is always a JSON list, whichever lines are blank.
+ * jiannius/myinvois#23: AddressLine is always a JSON list, whichever lines are blank, and
+ * 'NA' is sent only when every line is (LHDN: with 'NA' the other fields are not provided).
  */
 class UblAddressTest extends TestCase
 {
     protected const PARTIES = [
         'supplier' => 'Invoice.0.AccountingSupplierParty.0.Party.0.PostalAddress.0',
         'buyer' => 'Invoice.0.AccountingCustomerParty.0.Party.0.PostalAddress.0',
+        'shipping' => 'Invoice.0.Delivery.0.DeliveryParty.0.PostalAddress.0',
     ];
 
     /**
@@ -27,9 +29,11 @@ class UblAddressTest extends TestCase
             'line 2 empty, line 3 set' => [['Lot 1', '', 'Taman Three'], ['Lot 1', 'Taman Three']],
             'line 2 null, line 3 set' => [['Lot 1', null, 'Taman Three'], ['Lot 1', 'Taman Three']],
             'line 2 spaces, line 3 set' => [['Lot 1', '   ', 'Taman Three'], ['Lot 1', 'Taman Three']],
-            'line 1 empty' => [['', null, null], ['NA']],
-            'line 1 empty, others set' => [['', 'Jalan Two', 'Taman Three'], ['NA', 'Jalan Two', 'Taman Three']],
-            'line 1 null, line 3 set' => [[null, null, 'Taman Three'], ['NA', 'Taman Three']],
+            'line 1 empty, line 2 set' => [['', 'Jalan Two', null], ['Jalan Two']],
+            'line 1 empty, others set' => [['', 'Jalan Two', 'Taman Three'], ['Jalan Two', 'Taman Three']],
+            'line 1 null, line 3 set' => [[null, null, 'Taman Three'], ['Taman Three']],
+            'every line empty' => [['', '', ''], ['NA']],
+            'every line null' => [[null, null, null], ['NA']],
             'every line set' => [['Lot 1', 'Jalan Two', 'Taman Three'], ['Lot 1', 'Jalan Two', 'Taman Three']],
             'a line that is just a zero' => [['Lot 1', '0', null], ['Lot 1', '0']],
         ];
@@ -38,7 +42,7 @@ class UblAddressTest extends TestCase
     protected function build(array $lines) : array
     {
         $address = ['address_line_1' => $lines[0], 'address_line_2' => $lines[1], 'address_line_3' => $lines[2]];
-        $document = DocumentFixture::invoice();
+        $document = DocumentFixture::invoice(['shipping' => ['name' => 'Recipient']]);
 
         foreach (array_keys(self::PARTIES) as $party) {
             $document[$party] = [...$document[$party], ...$address];
@@ -49,7 +53,7 @@ class UblAddressTest extends TestCase
 
     #[Test]
     #[DataProvider('addresses')]
-    public function address_lines_are_a_list_for_supplier_and_buyer(array $given, array $expected) : void
+    public function address_lines_are_a_list_for_every_party(array $given, array $expected) : void
     {
         // through JSON, as it is sent: a gap in the keys would turn the list into an object
         $ubl = json_decode(json_encode($this->build($given)));
@@ -62,41 +66,31 @@ class UblAddressTest extends TestCase
         }
     }
 
-    #[Test]
-    public function the_shipping_address_is_a_list_too() : void
+    /**
+     * restore() has no shipping address; it reads supplier and buyer by position, and the
+     * payload carries no position for a blank line.
+     */
+    public static function restored() : array
     {
-        $document = DocumentFixture::invoice([
-            'shipping' => ['name' => 'Recipient', 'address_line_1' => 'Lot 1', 'address_line_2' => '', 'address_line_3' => 'Taman Three'],
-        ]);
-
-        $lines = data_get(json_decode(json_encode(UBL::build($document))), 'Invoice.0.Delivery.0.DeliveryParty.0.PostalAddress.0.AddressLine');
-
-        $this->assertIsArray($lines);
-        $this->assertCount(2, $lines);
+        return [
+            'line 2 blank' => [['Lot 1', '', 'Taman Three'], ['Lot 1', 'Taman Three', null]],
+            'line 1 blank' => [['', 'Jalan Two', null], ['Jalan Two', null, null]],
+            'every line blank' => [['', '', ''], ['NA', null, null]],
+        ];
     }
 
     #[Test]
-    public function restore_reads_the_lines_by_position() : void
+    #[DataProvider('restored')]
+    public function restore_reads_the_lines_by_position(array $given, array $expected) : void
     {
-        // the payload carries no position for a blank line: line 3 comes back as line 2
-        $data = UBL::restore(json_encode($this->build(['Lot 1', '', 'Taman Three'])));
+        $data = UBL::restore(json_encode($this->build($given)));
 
-        foreach (array_keys(self::PARTIES) as $party) {
-            $this->assertSame('Lot 1', data_get($data, $party.'.address_line_1'));
-            $this->assertSame('Taman Three', data_get($data, $party.'.address_line_2'));
-            $this->assertNull(data_get($data, $party.'.address_line_3'));
-        }
-    }
-
-    #[Test]
-    public function restore_gives_na_for_a_blank_first_line() : void
-    {
-        $data = UBL::restore(json_encode($this->build(['', 'Jalan Two', null])));
-
-        foreach (array_keys(self::PARTIES) as $party) {
-            $this->assertSame('NA', data_get($data, $party.'.address_line_1'));
-            $this->assertSame('Jalan Two', data_get($data, $party.'.address_line_2'));
-            $this->assertNull(data_get($data, $party.'.address_line_3'));
+        foreach (['supplier', 'buyer'] as $party) {
+            $this->assertSame($expected, [
+                data_get($data, $party.'.address_line_1'),
+                data_get($data, $party.'.address_line_2'),
+                data_get($data, $party.'.address_line_3'),
+            ], $party);
         }
     }
 }

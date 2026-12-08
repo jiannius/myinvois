@@ -477,7 +477,7 @@ The SDK accepts a flat array shape (translated internally to UBL). Below is the 
         'msic_code' => '46510',           // required
         'msic_description' => '...',      // required
         'address_line_1' => '...',        // required
-        'address_line_2' => '...',        // blank lines are skipped, so a line 3 is then sent (and restored) as line 2
+        'address_line_2' => '...',        // blank lines are skipped: the filled ones move up (also on restore); 'NA' is sent only when all are blank
         'address_line_3' => '...',
         'postcode' => '50480',
         'city' => 'Kuala Lumpur',         // required
