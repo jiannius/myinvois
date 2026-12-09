@@ -285,19 +285,37 @@ class SubmitAttempts
             $closes = [];
 
             foreach ($decisions as $number => $decision) {
-                $closes[] = $this->apply($decision, $groups[$number], $local[$number]);
+                $closes[$number] = $this->apply($decision, $groups[$number], $local[$number]);
             }
 
             return $closes;
         }));
 
-        foreach ($closes as $close) $close();
+        // the rows are saved, so a failed close neither stops the other closes nor loses what
+        // was restored (#28): the attempt stays pending until a direct submitDocuments() settles it
+        // or it is released by hand (queueSubmission() refuses a parent with a live row first)
+        $blocking = null;
+
+        foreach ($closes as $number => $close) {
+            try {
+                $close();
+            }
+            catch (\Throwable $e) {
+                // a document that is not restored would be sent next, and with its old attempt
+                // still open a later lookup could miss that POST: this failure stops the call
+                if (! $decisions[$number]['live'] && ! $blocking) $blocking = $e;
+                else report($e);
+            }
+        }
 
         $this->recovered = $decisions
             ->filter(fn ($decision) => $decision['live'])
             ->groupBy(fn ($decision) => (string) $decision['uid'], preserveKeys: true)
             ->map(fn ($decisions) => $decisions->keys()->map(fn ($number) => (string) $number)->values()->all())
             ->all();
+
+        // thrown only now, so recovered() still says what was restored
+        if ($blocking) throw $blocking;
 
         $restoredNumbers = $decisions->filter(fn ($decision) => $decision['live'])->keys()->map(fn ($number) => (string) $number)->all();
 
