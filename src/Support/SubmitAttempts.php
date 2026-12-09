@@ -316,7 +316,7 @@ class SubmitAttempts
         // thrown only now, so recovered() still says what was restored
         if ($blocking) throw $blocking;
 
-        $restoredNumbers =$decisions->filter(fn ($decision) => $decision['live'])->keys()->map(fn ($number) => (string) $number)->all();
+        $restoredNumbers = $decisions->filter(fn ($decision) => $decision['live'])->keys()->map(fn ($number) => (string) $number)->all();
 
         if (! $restoredNumbers) return $this->reuseIssueTimes($documents, $parents);
 
