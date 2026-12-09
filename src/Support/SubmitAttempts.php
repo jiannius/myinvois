@@ -292,7 +292,8 @@ class SubmitAttempts
         }));
 
         // the rows are saved, so a failed close neither stops the other closes nor loses what
-        // was restored (#28): the attempt stays pending and the next submission settles it
+        // was restored (#28): the attempt stays pending until a direct submitDocuments() settles it
+        // or it is released by hand (queueSubmission() refuses a parent with a live row first)
         $blocking = null;
 
         foreach ($closes as $number => $close) {
