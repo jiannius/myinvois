@@ -285,19 +285,37 @@ class SubmitAttempts
             $closes = [];
 
             foreach ($decisions as $number => $decision) {
-                $closes[] = $this->apply($decision, $groups[$number], $local[$number]);
+                $closes[$number] = $this->apply($decision, $groups[$number], $local[$number]);
             }
 
             return $closes;
         }));
 
-        foreach ($closes as $close) $close();
+        // the rows are saved, so a failed close neither stops the other closes nor loses what
+        // was restored (#28): the attempt stays pending until a direct submitDocuments() settles it
+        // or it is released by hand (queueSubmission() refuses a parent with a live row first)
+        $blocking = null;
+
+        foreach ($closes as $number => $close) {
+            try {
+                $close();
+            }
+            catch (\Throwable $e) {
+                // a document that is not restored would be sent next, and with its old attempt
+                // still open a later lookup could miss that POST: this failure stops the call
+                if (! $decisions[$number]['live'] && ! $blocking) $blocking = $e;
+                else report($e);
+            }
+        }
 
         $this->recovered = $decisions
             ->filter(fn ($decision) => $decision['live'])
             ->groupBy(fn ($decision) => (string) $decision['uid'], preserveKeys: true)
             ->map(fn ($decisions) => $decisions->keys()->map(fn ($number) => (string) $number)->values()->all())
             ->all();
+
+        // thrown only now, so recovered() still says what was restored
+        if ($blocking) throw $blocking;
 
         $restoredNumbers = $decisions->filter(fn ($decision) => $decision['live'])->keys()->map(fn ($number) => (string) $number)->all();
 
@@ -464,11 +482,24 @@ class SubmitAttempts
      */
     protected function link(Collection $rows, Collection $group) : void
     {
+        // one slot per row an attempt recorded: long descriptions that cut to the same number
+        // may belong to different parents, so each slot takes one row
+        $slots = $group->flatMap(fn ($attempt) => array_map(
+            fn ($number) => ['number' => ParentRows::rowNumber($number), 'attempt' => $attempt],
+            (array) $attempt->row_numbers,
+        ))->all();
+
         foreach ($rows as $row) {
             if ($row->parent_id !== null) continue;
 
-            $attempt = $group->first(fn ($attempt) => in_array($row->document_number, (array) $attempt->row_numbers, true))
-                ?? ($group->count() === 1 ? $group->first() : null);
+            $number = ParentRows::rowNumber($row->document_number);
+            $matches = array_filter($slots, fn ($slot) => $slot['number'] === $number);
+            $index = array_key_first($matches);
+
+            $attempt = $index !== null ? $slots[$index]['attempt'] : ($group->count() === 1 ? $group->first() : null);
+
+            // the last slot of a number stays, for more rows than were recorded
+            if (count($matches) > 1) unset($slots[$index]);
 
             if ($attempt) $row->update(['parent_type' => $attempt->parent_type, 'parent_id' => $attempt->parent_id]);
         }
@@ -619,9 +650,10 @@ class SubmitAttempts
 
         foreach ($group as $attempt) {
             foreach ((array) ($attempt->row_numbers ?: [$number]) as $rowNumber) {
-                $rowNumber = $consolidated ? $rowNumber : $number;
+                // cut here too: an attempt recorded before v1.9.0 holds whole descriptions
+                $rowNumber = ParentRows::rowNumber($consolidated ? $rowNumber : $number);
 
-                $row = $existing->first(fn ($row) => $row->document_number === $rowNumber
+                $row = $existing->first(fn ($row) => ParentRows::rowNumber($row->document_number) === $rowNumber
                     && ($row->parent_id === null || ($row->parent_type === $attempt->parent_type && (string) $row->parent_id === $attempt->parent_id)));
 
                 if ($row) {

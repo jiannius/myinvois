@@ -184,6 +184,10 @@ $result = app('myinvois')->submitDocuments([
 
 When **every** line item across all submitted documents has only classification code `004`, the SDK treats it as a consolidated submission and creates one `myinvois_documents` row per **line item** (using `description` as `document_number` and the parent invoice number as `consolidate_number`), rather than one row per document.
 
+`document_number` holds 255 characters, so a longer description is **stored cut** to its first 255 (the XML/JSON sent to MyInvois keeps the whole description). The row, `Myinvois::rowNumbers()` and the events' `documentNumbers` all carry the cut value: if you look a row up by description, use `mb_substr($description, 0, 255)`. Parent keys are still the whole description. LHDN's own limit for a line description is [300 characters](https://sdk.myinvois.hasil.gov.my/documents/invoice-v1-1/) (see below).
+
+**Line descriptions over 300 characters are refused** (since v1.9.0), on every document, consolidated or not. `submitDocuments()` and `queueSubmission()` throw `InvalidArgumentException` before anything is sent, e.g. `Line 2 of INV-0001 has a description of 301 characters. MyInvois allows at most 300.` The count is of the text as sent (trimmed, repeated spaces collapsed), and the text is never cut. `validator()` reports the same message on `line_items.{key}.description`.
+
 To link a consolidated document's rows to a parent (`forParents()` / `queueSubmission()`), key the parent by the **document number**: that parent then owns every line's row. Keying each line by its `description` still works, but only when that description names nothing else in the batch. If two documents both have an "Audit Services" line, or a line is named like another document's number, the call throws `InvalidArgumentException` before anything is sent, instead of linking a row to the wrong parent.
 
 ### Failure handling
@@ -357,7 +361,7 @@ Every document of the batch is decided before anything is written. If any docume
 
 | Lookup result | What happens |
 |---|---|
-| One `Submitted` / `Valid` match | Its rows are written (linked, one per line for a consolidated document, `created_at` = LHDN's received time; a row of that uuid that already exists is linked instead). That document is not sent again. The rest of the batch is sent as usual, and `recoveredSubmissions()` on the client lists what was restored (submission uid => document numbers). When nothing is left to send, `MyinvoisPendingAttemptException` (`recovered`) is thrown instead. The queued job fires `SubmissionAccepted` and polls for each restored submission. |
+| One `Submitted` / `Valid` match | Its rows are written (linked, one per line for a consolidated document, `created_at` = LHDN's received time; a row of that uuid that already exists is linked instead). That document is not sent again. The rest of the batch is sent as usual, and `recoveredSubmissions()` on the client lists what was restored (submission uid => document numbers). When nothing is left to send, `MyinvoisPendingAttemptException` (`recovered`) is thrown instead. The queued job fires `SubmissionAccepted` and polls for each restored submission. Read `recoveredSubmissions()` after any exception, not only that one: a database failure while closing attempts can follow a restore. |
 | Only `Invalid` / `Cancelled` matches | The newest is recorded as a row, the attempt is closed, and the document is sent. |
 | Several live matches | Refused (`multiple_matches`), naming the number. Check MyInvois and cancel the extra one; the package never cancels on its own. |
 | The lookup fails (outage, error answer, more pages than it reads) | Refused (`lookup_failed`). The attempt stays pending. |
@@ -475,7 +479,7 @@ The SDK accepts a flat array shape (translated internally to UBL). Below is the 
         'msic_code' => '46510',           // required
         'msic_description' => '...',      // required
         'address_line_1' => '...',        // required
-        'address_line_2' => '...',
+        'address_line_2' => '...',        // blank lines are skipped: the filled ones move up (also on restore); 'NA' is sent only when all are blank
         'address_line_3' => '...',
         'postcode' => '50480',
         'city' => 'Kuala Lumpur',         // required

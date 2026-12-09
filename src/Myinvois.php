@@ -278,6 +278,8 @@ class Myinvois
 
         if (! $documents) throw new \InvalidArgumentException('No documents to submit');
 
+        UBL::assertDescriptionLengths($documents);
+
         $parents = array_filter(collect($parents)->all(), fn ($parent) => $parent instanceof Model);
         $entries = ParentRows::resolve($documents, $parents);
         $missing = ParentRows::missing($entries);
@@ -409,15 +411,21 @@ class Myinvois
 
     /**
      * The myinvois_documents row numbers a flat document will produce: its own number, or
-     * for a consolidated document the description of each line item. (Not the parent keys:
-     * see forParents().)
+     * for a consolidated document the description of each line item, cut to the 255
+     * characters the column holds. (Not the parent keys: see forParents().)
      *
      * @return array<int, string>
      */
     public static function rowNumbers($document) : array
     {
         if (UBL::isConsolidated($document)) {
-            return collect(data_get($document, 'line_items', []))->pluck('description')->filter()->unique()->values()->all();
+            return collect(data_get($document, 'line_items', []))
+                ->pluck('description')
+                ->filter()
+                ->map(fn ($description) => ParentRows::rowNumber($description))
+                ->unique()
+                ->values()
+                ->all();
         }
 
         return array_values(array_filter([data_get($document, 'number')]));
@@ -1092,6 +1100,7 @@ class Myinvois
             throw_if(!$pkey || !$cert, \Exception::class, 'Missing private key / certificate');
 
             $this->assertParentsCover($documents);
+            UBL::assertDescriptionLengths($documents);
         }
         catch (\Throwable $e) {
             // a definite failure before anything is sent: a lock the caller (a queue job)
@@ -1292,7 +1301,7 @@ class Myinvois
     /**
      * The parent of each row of the documents (see ParentRows), or none without forParents().
      *
-     * @return array<int, array{document: ?string, row: ?string, key: ?string, parent: mixed}>
+     * @return array<int, array{document: ?string, row: ?string, line: ?string, key: ?string, parent: mixed}>
      */
     protected function parentEntries($documents) : array
     {
@@ -1371,10 +1380,12 @@ class Myinvois
      * The parent_type / parent_id of a row, from forParents().
      *
      * @param  array<int, array>  $entries  parentEntries() of the submitted documents
+     * @param  mixed  $line  the document number, or a consolidated line's whole description:
+     *                       two lines cut to the same row number may have different parents
      */
-    protected function parentAttributes(array $entries, $documentNumber, $rowNumber) : array
+    protected function parentAttributes(array $entries, $documentNumber, $line) : array
     {
-        $entry = collect($entries)->first(fn ($entry) => $entry['document'] === (string) $documentNumber && $entry['row'] === (string) $rowNumber);
+        $entry = collect($entries)->first(fn ($entry) => $entry['document'] === (string) $documentNumber && $entry['line'] === (string) $line);
         $parent = $entry['parent'] ?? null;
 
         return $parent instanceof Model ? ['parent_type' => $parent->getMorphClass(), 'parent_id' => $parent->getKey()] : [];
@@ -1411,7 +1422,7 @@ class Myinvois
                     $myinvoisDocuments->push($model::create([
                         'document_uuid' => data_get($data, 'uuid'),
                         'submission_uid' => $submissionUid,
-                        'document_number' => data_get($lineItem, 'description'),
+                        'document_number' => ParentRows::rowNumber(data_get($lineItem, 'description')),
                         'consolidate_number' => data_get($document, 'number'),
                         'status' => 'submitted',
                         'is_preprod' => $this->getSettings('preprod'),

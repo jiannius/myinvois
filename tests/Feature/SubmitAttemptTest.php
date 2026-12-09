@@ -3,9 +3,12 @@
 namespace Jiannius\Myinvois\Tests\Feature;
 
 use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Exceptions;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Sleep;
@@ -1008,6 +1011,199 @@ class SubmitAttemptTest extends TestCase
         Event::assertNotDispatched(SubmissionFailed::class);
         Queue::assertPushed(PollSubmission::class, fn ($poll) => $poll->submissionUid === 'SUBX');
         $this->assertSame(0, $this->posts());
+    }
+
+    // ---- a failed close (#28) ------------------------------------------
+
+    /** Make the UPDATE that closes this document's attempts fail, until closeWorks(). */
+    protected function closeFails(string $number = 'INV-0001') : void
+    {
+        DB::unprepared("CREATE TRIGGER close_fails BEFORE UPDATE ON myinvois_submit_attempts WHEN NEW.document_number = '{$number}' BEGIN SELECT RAISE(ABORT, 'close failed'); END");
+    }
+
+    protected function closeWorks() : void
+    {
+        DB::unprepared('DROP TRIGGER close_fails');
+    }
+
+    protected function assertCloseReported() : void
+    {
+        Exceptions::assertReported(fn (QueryException $e) => str_contains($e->getMessage(), 'close failed'));
+    }
+
+    #[Test]
+    public function the_job_announces_a_restored_document_even_when_closing_its_attempt_fails() : void
+    {
+        Event::fake([SubmissionAccepted::class, SubmissionFailed::class]);
+        Exceptions::fake();
+        $order = OrgOrder::create();
+        $attempt = $this->pendingAttempt($order);
+        $this->travel(2)->minutes();
+        $this->recent = fn () => $this->recentPage([$this->entry(['status' => 'Submitted'])]);
+        $this->closeFails();
+
+        $this->queuedJob($order)->handle();
+
+        Event::assertDispatched(SubmissionAccepted::class, fn ($e) => $e->submissionUid === 'SUBX' && $e->documentNumbers === ['INV-0001']);
+        Event::assertNotDispatched(SubmissionFailed::class);
+        Queue::assertPushed(PollSubmission::class, fn ($poll) => $poll->submissionUid === 'SUBX');
+        $this->assertCloseReported();
+        $this->assertSame(0, $this->posts());
+        $this->assertSame(MyinvoisSubmitAttempt::PENDING, $attempt->refresh()->status);
+    }
+
+    #[Test]
+    public function a_restored_attempt_left_pending_by_a_failed_close_is_settled_by_the_next_submit() : void
+    {
+        Exceptions::fake();
+        $order = Order::create();
+        $attempt = $this->timedOut($order);
+        $this->travel(6)->minutes();
+        $this->recent = fn () => $this->recentPage([$this->entry()]);
+        $this->closeFails();
+
+        $client = $this->myinvois();
+
+        try {
+            $client->forParents(['INV-0001' => $order])->submitDocuments([DocumentFixture::invoice()]);
+            $this->fail('Expected recovery.');
+        }
+        catch (MyinvoisPendingAttemptException $e) {
+            $this->assertSame(MyinvoisPendingAttemptException::RECOVERED, $e->getReason());
+        }
+
+        $this->assertSame(['SUBX' => ['INV-0001']], $client->recoveredSubmissions());
+        $this->assertCloseReported();
+        $this->assertTrue(Myinvois::hasPendingAttempt($order));
+
+        $this->closeWorks();
+
+        $this->assertSame(MyinvoisPendingAttemptException::RECOVERED, $this->resubmit($order)->getReason());
+        $this->assertSame(MyinvoisSubmitAttempt::ADOPTED, $attempt->refresh()->outcome);
+        $this->assertSame('UIDX', $attempt->document_uuid);
+        $this->assertSame($order->id, MyinvoisDocument::sole()->parent_id);
+        $this->assertSame(1, $this->posts(), 'only the first, timed out, POST');
+        $this->assertSame(1, $this->recentCalls(), 'settled from the saved row');
+    }
+
+    #[Test]
+    public function one_failed_close_does_not_lose_or_leave_open_the_other_restored_documents() : void
+    {
+        Exceptions::fake();
+        $a = Order::create();
+        $b = Order::create();
+        $this->batchTimedOut($a, $b);
+        $this->travel(6)->minutes();
+        $this->recent = fn () => $this->recentPage([
+            $this->entry(),
+            $this->entry(['uuid' => 'UIDY', 'internalId' => 'INV-0002']),
+        ]);
+        $this->closeFails('INV-0001');
+
+        $client = $this->myinvois();
+
+        try {
+            $client->forParents(['INV-0001' => $a, 'INV-0002' => $b])
+                ->submitDocuments([DocumentFixture::invoice(), DocumentFixture::invoice(['number' => 'INV-0002'])]);
+            $this->fail('Expected recovery.');
+        }
+        catch (MyinvoisPendingAttemptException $e) {
+            $this->assertSame(['INV-0001', 'INV-0002'], $e->getDocumentNumbers());
+        }
+
+        $this->assertSame(['SUBX' => ['INV-0001', 'INV-0002']], $client->recoveredSubmissions());
+        $this->assertTrue(Myinvois::hasPendingAttempt($a));
+        $this->assertFalse(Myinvois::hasPendingAttempt($b));
+    }
+
+    #[Test]
+    public function a_restored_document_whose_close_failed_stays_out_of_the_post_of_the_rest() : void
+    {
+        Exceptions::fake();
+        $a = Order::create();
+        $b = Order::create();
+        $this->timedOut($a);
+        $this->travel(6)->minutes();
+        $this->recent = fn () => $this->recentPage([$this->entry()]);
+        $this->post = fn () => $this->accepted('UID2', 'INV-0002', 'SUB2');
+        $this->closeFails('INV-0001');
+
+        $client = $this->myinvois();
+        $client->forParents(['INV-0001' => $a, 'INV-0002' => $b])->withoutPolling()
+            ->submitDocuments([DocumentFixture::invoice(), DocumentFixture::invoice(['number' => 'INV-0002'])]);
+
+        $posted = Http::recorded(fn ($request) => $request->method() === 'POST' && str_contains($request->url(), 'documentsubmissions'))->last()[0];
+        $this->assertSame(['INV-0002'], collect($posted['documents'])->pluck('codeNumber')->all());
+        $this->assertSame(['SUBX' => ['INV-0001']], $client->recoveredSubmissions());
+        $this->assertCloseReported();
+    }
+
+    #[Test]
+    public function a_failed_close_of_a_not_found_attempt_sends_nothing_and_keeps_the_restored_sibling() : void
+    {
+        Exceptions::fake();
+        $a = Order::create();
+        $b = Order::create();
+        $this->batchTimedOut($a, $b);
+        $this->travel(15)->minutes();
+        $this->recent = fn () => $this->recentPage([$this->entry(['uuid' => 'UIDY', 'internalId' => 'INV-0002'])]);
+        $this->closeFails('INV-0001');
+
+        $client = $this->myinvois();
+
+        try {
+            $client->forParents(['INV-0001' => $a, 'INV-0002' => $b])
+                ->submitDocuments([DocumentFixture::invoice(), DocumentFixture::invoice(['number' => 'INV-0002'])]);
+            $this->fail('Expected the failed close to surface.');
+        }
+        catch (QueryException) {
+        }
+
+        // INV-0001 would be resent with its old attempt still open: nothing goes out
+        $this->assertSame(1, $this->posts());
+        $this->assertSame(['SUBX' => ['INV-0002']], $client->recoveredSubmissions());
+        $this->assertTrue(Myinvois::hasPendingAttempt($a));
+        $this->assertFalse(Myinvois::hasPendingAttempt($b));
+
+        $this->closeWorks();
+        $this->post = fn () => $this->accepted();
+
+        $this->myinvois()->forParents(['INV-0001' => $a])->withoutPolling()
+            ->submitDocuments([DocumentFixture::invoice(['issued_at' => '2026-11-10 10:15:00'])]);
+
+        $this->assertSame(2, $this->posts());
+        $this->assertSame('2026-01-15T09:30:00Z', $this->postedIssuedAt());
+        $this->assertFalse(Myinvois::hasPendingAttempt($a));
+    }
+
+    #[Test]
+    public function a_failed_close_of_an_invalid_match_sends_nothing_and_settles_without_a_second_row() : void
+    {
+        Exceptions::fake();
+        $order = Order::create();
+        $attempt = $this->timedOut($order);
+        $this->travel(6)->minutes();
+        $this->recent = fn () => $this->recentPage([$this->entry(['status' => 'Invalid'])]);
+        $this->closeFails();
+
+        try {
+            $this->myinvois()->forParents(['INV-0001' => $order])->submitDocuments([DocumentFixture::invoice()]);
+            $this->fail('Expected the failed close to surface.');
+        }
+        catch (QueryException) {
+        }
+
+        $this->assertSame(1, $this->posts());
+
+        $this->closeWorks();
+        $this->post = fn () => $this->accepted();
+
+        $this->myinvois()->forParents(['INV-0001' => $order])->withoutPolling()->submitDocuments([DocumentFixture::invoice()]);
+
+        $this->assertSame(2, $this->posts());
+        $this->assertSame(MyinvoisSubmitAttempt::FOUND_INVALID, $attempt->refresh()->outcome);
+        $this->assertSame(1, MyinvoisDocument::where('document_uuid', 'UIDX')->count());
+        $this->assertFalse(Myinvois::hasPendingAttempt($order));
     }
 
     // ---- release by hand -----------------------------------------------
