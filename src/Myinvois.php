@@ -106,6 +106,11 @@ class Myinvois
     protected bool $postStarted = false;
 
     /**
+     * Whether the last submitDocuments() ended keeping the lock (see lockKept()).
+     */
+    protected bool $lockKept = false;
+
+    /**
      * Set with beforePost(): called right before the submission POST is sent.
      */
     protected ?\Closure $beforePost = null;
@@ -271,6 +276,18 @@ class Myinvois
     public function postStarted() : bool
     {
         return $this->postStarted;
+    }
+
+    /**
+     * Whether the last submitDocuments() decided the lock must be kept, because LHDN may have
+     * the batch. Narrower than postStarted(), which is also true when the token step failed.
+     * A holder of the lock (see holderReleasesLock()) shortens it then, and frees it if not.
+     *
+     * @internal for Jobs\SubmitDocuments
+     */
+    public function lockKept() : bool
+    {
+        return $this->lockKept;
     }
 
     /**
@@ -1123,6 +1140,7 @@ class Myinvois
         // a lock the caller holds across retries is theirs to free (see holderReleasesLock())
         $holds = $this->holderReleases && $owner;
         $this->postStarted = false;
+        $this->lockKept = false;
         $this->attempts = collect();
         $this->recovered = [];
 
@@ -1260,6 +1278,8 @@ class Myinvois
             throw $e;
         }
         finally {
+            $this->lockKept = $keepLock;
+
             // kept: it must also outlive a rollback of the caller's transaction
             if ($owner && $keepLock) SubmissionLock::holdThroughRollback($parents, $preprod, $owner);
             elseif ($owner && ! $holds) SubmissionLock::release($parents, $preprod, $owner);

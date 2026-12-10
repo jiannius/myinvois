@@ -192,7 +192,7 @@ class SubmissionLockTable
                 ->where('owner', $owner)
                 ->whereNull('released_at')
                 ->where('expires_at', '>', $until)
-                ->update(['expires_at' => $until, 'outcome' => 'ambiguous', 'updated_at' => now()]);
+                ->update(['expires_at' => $until, 'outcome' => SubmissionLock::AMBIGUOUS, 'updated_at' => now()]);
         }
     }
 

@@ -24,6 +24,7 @@ use Jiannius\Myinvois\Models\MyinvoisDocument;
 use Jiannius\Myinvois\Models\MyinvoisSubmitAttempt;
 use Jiannius\Myinvois\Myinvois;
 use Jiannius\Myinvois\Support\SubmissionLock;
+use Jiannius\Myinvois\Tests\Fixtures\CertFixture;
 use Jiannius\Myinvois\Tests\Fixtures\DocumentFixture;
 use Jiannius\Myinvois\Tests\Fixtures\Order;
 use Jiannius\Myinvois\Tests\Fixtures\OrgOrder;
@@ -607,6 +608,39 @@ class QueuedHoldTest extends TestCase
     }
 
     #[Test]
+    public function an_unknown_error_from_the_post_itself_shortens() : void
+    {
+        $this->post = fn () => throw new \RuntimeException('boom');
+
+        $this->run_($this->queued());
+
+        $this->assertSame(1, $this->postCount);
+        $this->assertShortened();
+        $this->assertSame('ambiguous', $this->row($this->orders[0]->id)->outcome);
+        $this->assertTrue($this->assertFailedOnce(SubmissionFailed::ERROR)->ambiguous);
+    }
+
+    #[Test]
+    public function a_configuration_error_at_the_token_step_releases() : void
+    {
+        // a plain Order: the config cascade, with a key and certificate but no client id / secret
+        config()->set('services.myinvois.private_key', CertFixture::privateKey());
+        config()->set('services.myinvois.certificate', CertFixture::certificate());
+        Queue::fake();
+        $order = Order::create();
+        Myinvois::queueSubmission([DocumentFixture::invoice()], ['INV-0001' => $order]);
+
+        $this->run_(Queue::pushed(SubmitDocuments::class)->first());
+
+        $this->assertSame(0, $this->postCount);
+        $row = $this->row($order->id);
+        $this->assertNotNull($row->released_at, 'the mark is still held');
+        $this->assertSame('failed', $row->outcome);
+        $this->assertFalse($this->assertFailedOnce(SubmissionFailed::ERROR)->ambiguous);
+        $this->assertListenersSawFreeParents();
+    }
+
+    #[Test]
     public function a_redelivery_that_finds_posting_shortens() : void
     {
         $job = $this->queued();
@@ -1082,5 +1116,18 @@ class QueuedHoldTest extends TestCase
         $order = Order::create();
         $fake->forParents(['INV-0001' => $order])->submitDocuments([DocumentFixture::invoice()]);
         $this->assertNotNull($this->row($order->id)->released_at);
+    }
+
+    #[Test]
+    public function with_the_fake_an_unknown_error_while_saving_rows_still_shortens() : void
+    {
+        Myinvois::fake();
+        $job = $this->queued();
+        MyinvoisDocument::creating(fn () => throw new \RuntimeException('disk full'));
+
+        $this->run_($job);
+
+        $this->assertShortened();
+        $this->assertTrue($this->assertFailedOnce(SubmissionFailed::ERROR)->ambiguous);
     }
 }

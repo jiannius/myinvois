@@ -151,7 +151,7 @@ behaviour holds, so this is compatible.
 
 | Job exit (`src/Jobs/SubmitDocuments.php`) | Mark |
 |---|---|
-| Mark row check before sending: released, or taken by another send since (new, see below) | Untouched |
+| Mark row check before sending: released, or taken by another send since (new, see below) | The job is over: its own other marks are released (owner-checked). The released or taken one is left as it is |
 | Run marker `done` (`:168`) | Untouched (already released) |
 | Run marker `posting`, redelivered after a crash mid-POST (`:170-177`) | Shortened, then `ambiguous` announced |
 | Run marker `accepted` (`:179-185`) | Released, then `SubmissionAccepted`. With no rows: shortened, then `ambiguous` |

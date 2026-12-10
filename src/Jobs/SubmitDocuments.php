@@ -382,11 +382,11 @@ class SubmitDocuments implements ShouldBeEncrypted, ShouldQueue
         catch (Throwable $e) {
             report($e);
 
-            // LHDN may have the documents once the POST had started
-            if ($client->postStarted()) $this->shortenLock();
+            // submitDocuments() decided whether LHDN may have the documents
+            if ($client->lockKept()) $this->shortenLock();
             else $this->freeLock(SubmissionLock::FAILED);
 
-            $this->announce(SubmissionFailed::ERROR, [$e->getMessage()], ambiguous: $client->postStarted());
+            $this->announce(SubmissionFailed::ERROR, [$e->getMessage()], ambiguous: $client->lockKept());
 
             return;
         }
