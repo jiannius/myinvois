@@ -84,6 +84,11 @@ class Myinvois
     protected ?string $lockOwner = null;
 
     /**
+     * Whether the caller that holds $lockOwner frees it itself (see holderReleasesLock()).
+     */
+    protected bool $holderReleases = false;
+
+    /**
      * Whether submitDocuments() polls for the verdict inline once LHDN accepts.
      */
     protected bool $polls = true;
@@ -99,6 +104,11 @@ class Myinvois
      * catches an unexpected exception can tell whether LHDN may have received the batch.
      */
     protected bool $postStarted = false;
+
+    /**
+     * Whether the last submitDocuments() ended keeping the lock (see lockKept()).
+     */
+    protected bool $lockKept = false;
 
     /**
      * Set with beforePost(): called right before the submission POST is sent.
@@ -193,6 +203,22 @@ class Myinvois
 
         $this->parents = $parents;
         $this->lockOwner = $lockOwner;
+        // a client (or the fake) reused for another call goes back to freeing its own lock
+        $this->holderReleases = false;
+
+        return $this;
+    }
+
+    /**
+     * Leave the lock passed to forParents() alone: submitDocuments() neither frees nor
+     * shortens it, whatever happens, because the caller holds it across retries and frees it
+     * once it has the outcome. Call it after forParents().
+     *
+     * @internal for Jobs\SubmitDocuments
+     */
+    public function holderReleasesLock(bool $holds = true) : static
+    {
+        $this->holderReleases = $holds;
 
         return $this;
     }
@@ -253,6 +279,18 @@ class Myinvois
     }
 
     /**
+     * Whether the last submitDocuments() decided the lock must be kept, because LHDN may have
+     * the batch. Narrower than postStarted(), which is also true when the token step failed.
+     * A holder of the lock (see holderReleasesLock()) shortens it then, and frees it if not.
+     *
+     * @internal for Jobs\SubmitDocuments
+     */
+    public function lockKept() : bool
+    {
+        return $this->lockKept;
+    }
+
+    /**
      * Submit documents on a queue worker instead of inside the request.
      *
      * $documents is the flat contract (see Helpers/Sample.php); validate it first.
@@ -262,6 +300,8 @@ class Myinvois
      *
      * Takes the in-flight lock of every parent and checks none is already SUBMITTED / VALID
      * (MyinvoisInFlightException otherwise), then dispatches Jobs\SubmitDocuments and returns.
+     * The job holds the lock, across its retries, until it has an outcome; it expires about
+     * 67 minutes after dispatch if the job is lost (SubmitDocuments::HOLD_SECONDS).
      * The outcome arrives as events (SubmissionAccepted / Succeeded / Failed) carrying
      * $context, an opaque array of scalars the app can use to find its way back (a user id,
      * a batch id). The job payload holds the documents, parent references, the lock token and
@@ -296,7 +336,9 @@ class Myinvois
         static::assertSingleClient($models);
 
         $preprod = (bool) static::clientFor($models->first())->getSettings('preprod');
-        $owner = SubmissionLock::acquire($models, $preprod);
+        // without the table the cache lock keeps its usual life, as before
+        $marked = SubmissionLock::durable();
+        $owner = SubmissionLock::acquire($models, $preprod, $marked ? SubmitDocuments::HOLD_SECONDS : null);
 
         try {
             // The job runs only after the surrounding transaction commits (afterCommit) and is
@@ -314,14 +356,20 @@ class Myinvois
                 $preprod,
                 $owner,
                 $context,
+                $marked,
             )
                 ->onConnection(config('services.myinvois.queue_connection'))
                 ->onQueue(config('services.myinvois.queue'));
         }
         catch (\Throwable $e) {
-            SubmissionLock::release($models, $preprod, $owner);
+            // a sync job that threw after its POST has already settled the lock (shortened
+            // when LHDN may have the documents): leave it
+            if (! SubmitDocuments::postedInline($owner)) SubmissionLock::release($models, $preprod, $owner);
 
             throw $e;
+        }
+        finally {
+            SubmitDocuments::forgetInline($owner);
         }
     }
 
@@ -388,8 +436,8 @@ class Myinvois
      * time (never a reused one). Nothing is cancelled or asked of MyInvois.
      *
      * The caller does not hold the submission lock: it is taken for the moment of the release, and
-     * a submission in flight (or a lock kept after an ambiguous failure, until its TTL) refuses it
-     * with MyinvoisInFlightException. $preprod defaults to the parent's client (clientFor()).
+     * a submission in flight, a queued one that has no outcome yet, or a lock kept after an
+     * ambiguous failure (until its TTL) refuses it with MyinvoisInFlightException. $preprod defaults to the parent's client (clientFor()).
      *
      * @throws MyinvoisInFlightException
      */
@@ -1089,7 +1137,10 @@ class Myinvois
         $preprod = (bool) $this->getSettings('preprod');
         $parents = $this->parentsOf($documents);
         $owner = $this->lockOwner;
+        // a lock the caller holds across retries is theirs to free (see holderReleasesLock())
+        $holds = $this->holderReleases && $owner;
         $this->postStarted = false;
+        $this->lockKept = false;
         $this->attempts = collect();
         $this->recovered = [];
 
@@ -1106,7 +1157,7 @@ class Myinvois
             // a definite failure before anything is sent: a lock the caller (a queue job)
             // already took for us is freed now, not left to expire. Owner-checked, so a
             // lock someone else holds is untouched.
-            if ($owner && $parents) SubmissionLock::release($parents, $preprod, $owner);
+            if ($owner && $parents && ! $holds) SubmissionLock::release($parents, $preprod, $owner);
 
             throw $e;
         }
@@ -1136,7 +1187,7 @@ class Myinvois
             }
             catch (\Throwable $e) {
                 // only frees locks this owner holds; a lock someone else took is left alone
-                if ($owner) SubmissionLock::release($parents, $preprod, $owner);
+                if ($owner && ! $holds) SubmissionLock::release($parents, $preprod, $owner);
 
                 throw $e;
             }
@@ -1227,9 +1278,11 @@ class Myinvois
             throw $e;
         }
         finally {
-            if ($owner && ! $keepLock) SubmissionLock::release($parents, $preprod, $owner);
+            $this->lockKept = $keepLock;
+
             // kept: it must also outlive a rollback of the caller's transaction
-            elseif ($owner) SubmissionLock::holdThroughRollback($parents, $preprod, $owner);
+            if ($owner && $keepLock) SubmissionLock::holdThroughRollback($parents, $preprod, $owner);
+            elseif ($owner && ! $holds) SubmissionLock::release($parents, $preprod, $owner);
         }
 
         if ($myinvoisDocuments) {

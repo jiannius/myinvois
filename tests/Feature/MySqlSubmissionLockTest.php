@@ -272,6 +272,49 @@ class MySqlSubmissionLockTest extends Orchestra
     }
 
     #[Test]
+    public function shorten_and_the_job_s_read_take_no_gap_locks() : void
+    {
+        $this->seedRows('a', 'm', 'z');
+        $parents = [$this->order('c'), $this->order('m')];
+
+        DB::beginTransaction();
+
+        $owner = SubmissionLock::acquire($parents, false, 4000);
+        SubmissionLock::shorten($parents, false, $owner);
+        $this->assertSame(['X,REC_NOT_GAP'], $this->recordLocks(), 'shorten');
+        SubmissionLock::shorten([$this->order('p')], false, $owner);
+        $this->assertSame(['X,REC_NOT_GAP'], $this->recordLocks(), 'shorten of a parent never claimed');
+
+        SubmissionLock::release($parents, false, $owner, SubmissionLock::ACCEPTED);
+        DB::commit();
+
+        DB::beginTransaction();
+        $this->assertSame([null, 'accepted'], array_values(array_map(
+            fn ($row) => $row?->outcome,
+            SubmissionLock::marks([$this->order('d'), $this->order('m')], false),
+        )));
+        $this->assertSame([], $this->recordLocks(), 'a plain read locks nothing');
+    }
+
+    #[Test]
+    public function a_shortened_mark_keeps_its_other_columns_and_is_never_lengthened() : void
+    {
+        $order = $this->order('a');
+        $owner = SubmissionLock::acquire([$order], false, 4000);
+
+        SubmissionLock::shorten([$order], false, $owner);
+        $first = SubmissionLock::marks([$order], false)[SubmissionLock::key($order, false)];
+        sleep(1);
+        SubmissionLock::shorten([$order], false, $owner);
+        $second = SubmissionLock::marks([$order], false)[SubmissionLock::key($order, false)];
+
+        $this->assertSame($first->expires_at, $second->expires_at, 'shortened once is not moved later');
+        $this->assertSame('ambiguous', $second->outcome);
+        $this->assertSame($owner, $second->owner);
+        $this->assertNull($second->released_at);
+    }
+
+    #[Test]
     public function a_competing_claim_waits_for_the_other_session_and_then_refuses() : void
     {
         $this->seedRows('a');

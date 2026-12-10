@@ -33,6 +33,23 @@ class SubmissionLock
 
     public const RETAKE_SLEEP_MS = 200;
 
+    /** Why a queued job released a mark (kept on the row, see release()). */
+    public const ACCEPTED = 'accepted';
+
+    public const REJECTED = 'rejected';
+
+    public const FAILED = 'failed';
+
+    public const AMBIGUOUS = 'ambiguous';
+
+    public const GIVEN_UP = 'given_up';
+
+    /**
+     * The outcomes only a job writes: a mark of its own released with anything else (or with
+     * nothing) was released by somebody else, and the job must not send.
+     */
+    public const JOB_OUTCOMES = [self::ACCEPTED, self::REJECTED, self::FAILED, self::AMBIGUOUS, self::GIVEN_UP];
+
     protected static bool $warned = false;
 
     /**
@@ -156,7 +173,8 @@ class SubmissionLock
     }
 
     /**
-     * Free the locks held by the owner. Locks held by anyone else are left alone.
+     * Free the locks held by the owner. Locks held by anyone else are left alone. $outcome
+     * says why (a queued job's, see JOB_OUTCOMES); the cache lock has nowhere to keep it.
      *
      * A table release that fails outside a transaction is only reported, so it cannot turn a
      * submission LHDN accepted into a failure: the mark lapses at its expiry. Inside a
@@ -164,7 +182,7 @@ class SubmissionLock
      *
      * @param  iterable<Model|array{type: string, id: mixed}>  $parents  models or references
      */
-    public static function release(iterable $parents, bool $preprod, string $owner) : void
+    public static function release(iterable $parents, bool $preprod, string $owner, ?string $outcome = null) : void
     {
         $parents = static::unique($parents, $preprod);
         $durable = null;
@@ -172,7 +190,7 @@ class SubmissionLock
         try {
             $durable = static::durable();
 
-            if ($durable) SubmissionLockTable::release(static::references($parents), $preprod, $owner);
+            if ($durable) SubmissionLockTable::release(static::references($parents), $preprod, $owner, $outcome);
             else static::forget(array_keys($parents), $owner);
         }
         catch (\Throwable $e) {
@@ -181,6 +199,44 @@ class SubmissionLock
 
             report($e);
         }
+    }
+
+    /**
+     * Cut the owner's marks down to lock_seconds from now, after a failure that may have
+     * reached LHDN: the pending submit attempt is the guard from here, not an hour-long hold.
+     * Never lengthens one. Nothing to do for a cache lock, which only ever lives that long.
+     * Fails like release().
+     *
+     * @internal
+     *
+     * @param  iterable<Model|array{type: string, id: mixed}>  $parents
+     */
+    public static function shorten(iterable $parents, bool $preprod, string $owner) : void
+    {
+        try {
+            if (! static::durable()) return;
+
+            SubmissionLockTable::shorten(static::references(static::unique($parents, $preprod)), $preprod, $owner, now()->addSeconds(static::seconds()));
+        }
+        catch (\Throwable $e) {
+            if (SubmissionLockTable::connection()->transactionLevel() > 0) throw $e;
+
+            report($e);
+        }
+    }
+
+    /**
+     * The parents' rows as they are now, keyed like the lock (null: never written). A plain
+     * read: no locks. Only with the table (durable()).
+     *
+     * @internal
+     *
+     * @param  iterable<Model|array{type: string, id: mixed}>  $parents
+     * @return array<string, object|null>
+     */
+    public static function marks(iterable $parents, bool $preprod) : array
+    {
+        return SubmissionLockTable::read(static::references(static::unique($parents, $preprod)), $preprod);
     }
 
     /**

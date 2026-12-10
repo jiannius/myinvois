@@ -10,6 +10,7 @@ use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
+use Illuminate\Queue\Jobs\SyncJob;
 use Illuminate\Support\Facades\Cache;
 use Jiannius\Myinvois\Events\SubmissionAccepted;
 use Jiannius\Myinvois\Events\SubmissionFailed;
@@ -37,6 +38,11 @@ use Throwable;
  *
  * A failed outcome is an event (SubmissionFailed), never a failed queue job. Retries happen
  * only when LHDN definitely did not receive the request.
+ *
+ * The job holds the parents' in-flight lock from dispatch until it has an outcome, across
+ * its retries, and frees it before it tells the app. After a failure that may have reached
+ * LHDN it only shortens it to lock_seconds. Without the lock table (migration 005) the
+ * cache lock behaves as before: freed between retries.
  */
 class SubmitDocuments implements ShouldBeEncrypted, ShouldQueue
 {
@@ -76,6 +82,21 @@ class SubmitDocuments implements ShouldBeEncrypted, ShouldQueue
      */
     public const SETTLED_SECONDS = 86400;
 
+    /** Seconds after dispatch during which a run may still start (retryUntil()). */
+    public const RETRY_WINDOW = 3600;
+
+    /** Seconds one run may take ($timeout). */
+    public const TIMEOUT = 120;
+
+    /**
+     * Seconds queueSubmission() holds the lock for: the job's whole life plus slack, so it
+     * never lapses while the job could still POST. Only a lost job gets that far.
+     */
+    public const HOLD_SECONDS = self::RETRY_WINDOW + self::TIMEOUT + 300;
+
+    /** @var array<string, true> lock owners whose sync run reached its POST (see postedInline()) */
+    protected static array $postedInline = [];
+
     /**
      * Unlimited by the queue's own counter: a release() for the rate limiter also counts as
      * an attempt there. retryUntil() bounds the job instead, and retries are counted here.
@@ -93,7 +114,13 @@ class SubmitDocuments implements ShouldBeEncrypted, ShouldQueue
      * to a second worker while the first is still running (the run marker stops the second
      * from posting again, but it is better never to need it). CLAIMED_SECONDS follows it.
      */
-    public $timeout = 120;
+    public $timeout = self::TIMEOUT;
+
+    /**
+     * Whether queueSubmission() wrote the lock's rows for this job, so a run checks them
+     * before sending. Not promoted: a payload queued by an older version must read false.
+     */
+    public bool $marked = false;
 
     /**
      * Identifies this run of handle() in the `claimed:<run id>` marker, so a copy that was
@@ -130,7 +157,10 @@ class SubmitDocuments implements ShouldBeEncrypted, ShouldQueue
         public bool $preprod,
         public string $lockOwner,
         public array $context = [],
+        bool $marked = false,
     ) {
+        $this->marked = $marked;
+
         // run only once the surrounding database transaction (if any) has committed, so the
         // worker never sees parents that do not exist yet (Queueable already declares the property)
         $this->afterCommit = true;
@@ -138,7 +168,24 @@ class SubmitDocuments implements ShouldBeEncrypted, ShouldQueue
 
     public function retryUntil() : DateTimeInterface
     {
-        return now()->addHour();
+        return now()->addSeconds(static::RETRY_WINDOW);
+    }
+
+    /**
+     * Whether a sync run of the job under this lock owner reached its POST, for
+     * queueSubmission(): an exception out of the dispatch must then leave the lock as it is.
+     *
+     * @internal
+     */
+    public static function postedInline(string $lockOwner) : bool
+    {
+        return isset(static::$postedInline[$lockOwner]);
+    }
+
+    /** @internal */
+    public static function forgetInline(string $lockOwner) : void
+    {
+        unset(static::$postedInline[$lockOwner]);
     }
 
     /**
@@ -168,8 +215,8 @@ class SubmitDocuments implements ShouldBeEncrypted, ShouldQueue
         if ($state === static::RUN_DONE) return;
 
         if ($state === static::RUN_POSTING) {
-            // the POST may have gone out and nobody saw the outcome: the lock is left alone
-            // to expire, nothing is posted, and the app is told once
+            // the POST may have gone out and nobody saw the outcome: the lock is shortened
+            // and left to expire, nothing is posted, and the app is told once
             $this->announceStopped();
             $this->setRunState(static::RUN_DONE);
 
@@ -226,11 +273,14 @@ class SubmitDocuments implements ShouldBeEncrypted, ShouldQueue
 
     protected function submit() : void
     {
+        // released by hand, or somebody else has used a parent since: the payload is stale
+        if (! $this->markStillOurs()) return;
+
         try {
             $models = $this->resolveParents();
 
             if ($models === null) {
-                SubmissionLock::release($this->parents, $this->preprod, $this->lockOwner);
+                $this->freeLock(SubmissionLock::FAILED);
                 $this->announce(SubmissionFailed::ERROR, ['A document to submit no longer exists.']);
 
                 return;
@@ -239,7 +289,7 @@ class SubmitDocuments implements ShouldBeEncrypted, ShouldQueue
             $client = Myinvois::clientFor(reset($models))->withoutThrottleSleep();
 
             if ((bool) $client->getSettings('preprod') !== $this->preprod) {
-                SubmissionLock::release($this->parents, $this->preprod, $this->lockOwner);
+                $this->freeLock(SubmissionLock::FAILED);
                 $this->announce(SubmissionFailed::ENVIRONMENT, [
                     'The MyInvois environment of this document changed after it was queued. Submit it again.',
                 ]);
@@ -250,20 +300,25 @@ class SubmitDocuments implements ShouldBeEncrypted, ShouldQueue
         catch (Throwable $e) {
             // nothing was sent: a client that cannot be resolved is a definite failure
             report($e);
-            SubmissionLock::release($this->parents, $this->preprod, $this->lockOwner);
+            $this->freeLock(SubmissionLock::FAILED);
             $this->announce(SubmissionFailed::ERROR, [$e->getMessage()]);
 
             return;
         }
 
         // everything was restored by an earlier run (and announced then): nothing left to send
-        if (! $this->documentsToSend()) return;
+        if (! $this->documentsToSend()) {
+            $this->freeLock(SubmissionLock::ACCEPTED);
+
+            return;
+        }
 
         try {
             try {
                 // forParents() also refuses parents that resolve to more than one client
                 $result = $client
                     ->forParents($models, $this->lockOwner)
+                    ->holderReleasesLock(SubmissionLock::durable())
                     ->withoutPolling()
                     ->beforePost(fn () => $this->postingHook())
                     ->submitDocuments($this->documentsToSend());
@@ -284,7 +339,11 @@ class SubmitDocuments implements ShouldBeEncrypted, ShouldQueue
         }
         catch (MyinvoisPendingAttemptException $e) {
             // `recovered`: every document was restored, already announced above
-            if ($e->getReason() === MyinvoisPendingAttemptException::RECOVERED) return;
+            if ($e->getReason() === MyinvoisPendingAttemptException::RECOVERED) {
+                $this->freeLock(SubmissionLock::ACCEPTED);
+
+                return;
+            }
 
             // nothing was sent: wait until the lookup can decide, or LHDN can be asked again
             $retry = in_array($e->getReason(), [MyinvoisPendingAttemptException::STILL_CHECKING, MyinvoisPendingAttemptException::LOOKUP_FAILED], true)
@@ -297,11 +356,14 @@ class SubmitDocuments implements ShouldBeEncrypted, ShouldQueue
                 return;
             }
 
+            $this->freeLock($retry === null ? SubmissionLock::FAILED : SubmissionLock::GIVEN_UP);
             $this->announce(SubmissionFailed::PENDING, [$e->getMessage()]);
 
             return;
         }
         catch (MyinvoisInFlightException $e) {
+            // owner-checked: frees ours, never the one that refused us
+            $this->freeLock(SubmissionLock::FAILED);
             $this->announce(SubmissionFailed::IN_FLIGHT, [$e->getMessage()]);
 
             return;
@@ -320,17 +382,24 @@ class SubmitDocuments implements ShouldBeEncrypted, ShouldQueue
         catch (Throwable $e) {
             report($e);
 
-            // the lock is kept when the POST had started, freed otherwise (a no-op when
-            // submitDocuments() already freed it)
-            if (! $client->postStarted()) SubmissionLock::release($this->parents, $this->preprod, $this->lockOwner);
+            // submitDocuments() decided whether LHDN may have the documents
+            if ($client->lockKept()) $this->shortenLock();
+            else $this->freeLock(SubmissionLock::FAILED);
 
-            $this->announce(SubmissionFailed::ERROR, [$e->getMessage()], ambiguous: $client->postStarted());
+            $this->announce(SubmissionFailed::ERROR, [$e->getMessage()], ambiguous: $client->lockKept());
 
             return;
         }
 
         try {
-            $this->markAccepted($result);
+            try {
+                $this->markAccepted($result);
+            }
+            finally {
+                // before the events, so a listener already finds the parents free
+                $this->freeLock($this->hasRows($result) ? SubmissionLock::ACCEPTED : SubmissionLock::REJECTED);
+            }
+
             $this->handleResult($result);
         }
         catch (Throwable $e) {
@@ -341,8 +410,98 @@ class SubmitDocuments implements ShouldBeEncrypted, ShouldQueue
     }
 
     /**
+     * Whether the lock rows still say this job may send (jobs with $marked only). When not,
+     * the app has been told, or had been already, and the job is over.
+     *
+     * A parent whose mark this job released itself is finished (restored by an earlier run,
+     * or the whole job was): its documents are not sent again, whatever the cache remembers.
+     */
+    protected function markStillOurs() : bool
+    {
+        if (! $this->marked || ! SubmissionLock::durable()) return true;
+
+        $entries = collect($this->entries())->filter(fn ($entry) => $entry['parent']);
+        $toSend = array_map(fn ($document) => (string) data_get($document, 'number'), $this->documentsToSend());
+        $parents = $entries->filter(fn ($entry) => in_array((string) $entry['document'], $toSend, true))->pluck('parent')->all();
+
+        $finished = [];
+        $lost = null;
+
+        foreach (SubmissionLock::marks($parents, $this->preprod) as $key => $row) {
+            if ($row && $row->owner !== null && $row->owner !== $this->lockOwner) {
+                $lost = SubmissionFailed::IN_FLIGHT;
+
+                break;
+            }
+
+            // no row, or released by hand (any outcome a job does not write)
+            if (! $row || $row->owner === null || ($row->released_at !== null && ! in_array($row->outcome, SubmissionLock::JOB_OUTCOMES, true))) {
+                $lost = SubmissionFailed::ERROR;
+            }
+            elseif ($row->released_at !== null) {
+                $finished[] = $key;
+            }
+        }
+
+        if ($lost) {
+            // owner-checked: only the parents still marked as ours
+            $this->freeLock(SubmissionLock::FAILED);
+            $this->announce($lost, [
+                $lost === SubmissionFailed::IN_FLIGHT
+                    ? 'Another submission used this document after this one was queued, so it was not sent.'
+                    : 'The submission lock of this document was released after it was queued, so it was not sent. Submit it again.',
+            ]);
+
+            return false;
+        }
+
+        if (! $finished) return true;
+
+        $this->recoveredNumbers = array_values(array_unique([
+            ...$this->recoveredNumbers,
+            ...$entries
+                ->filter(fn ($entry) => in_array(SubmissionLock::key($entry['parent'], $this->preprod), $finished, true))
+                ->pluck('document')->map(fn ($number) => (string) $number)->all(),
+        ]));
+
+        return (bool) $this->documentsToSend();
+    }
+
+    /**
+     * Free the job's marks (owner-checked) and say why. Never throws: the app must still be
+     * told the outcome, and a mark that stays lapses at its expiry.
+     *
+     * @param  array<int, array{type: string, id: mixed}>|null  $parents  defaults to every parent
+     */
+    protected function freeLock(string $outcome, ?array $parents = null) : void
+    {
+        try {
+            SubmissionLock::release($parents ?? $this->parents, $this->preprod, $this->lockOwner, $outcome);
+        }
+        catch (Throwable $e) {
+            report($e);
+        }
+    }
+
+    protected function shortenLock() : void
+    {
+        try {
+            SubmissionLock::shorten($this->parents, $this->preprod, $this->lockOwner);
+        }
+        catch (Throwable $e) {
+            report($e);
+        }
+    }
+
+    /** Whether nothing will ever run the job again once released: sync, deferred, no queue. */
+    protected function runsInline() : bool
+    {
+        return $this->job === null || $this->job instanceof SyncJob;
+    }
+
+    /**
      * The queue gave up on the job (a worker timeout, the retryUntil cap, a crash). The POST
-     * may have been in progress, so the lock is left to expire.
+     * may have been in progress, so the lock is shortened and left to expire.
      */
     public function failed(Throwable $e) : void
     {
@@ -353,6 +512,7 @@ class SubmitDocuments implements ShouldBeEncrypted, ShouldQueue
 
     protected function announceStopped() : void
     {
+        $this->shortenLock();
         $this->announce(SubmissionFailed::AMBIGUOUS, [
             'The submission job was stopped before it finished. Check MyInvois before submitting again.',
         ], ambiguous: true);
@@ -363,6 +523,7 @@ class SubmitDocuments implements ShouldBeEncrypted, ShouldQueue
         // a timeout / 5xx on the POST: LHDN may have the documents. No retry, the lock stays
         // until its TTL so nobody resubmits blindly.
         if ($e->mayHaveReachedMyinvois()) {
+            $this->shortenLock();
             $this->announce(SubmissionFailed::AMBIGUOUS, [$e->getMessage()], ambiguous: true);
 
             return;
@@ -378,13 +539,23 @@ class SubmitDocuments implements ShouldBeEncrypted, ShouldQueue
                 return;
             }
 
+            $this->freeLock(SubmissionLock::GIVEN_UP);
             $this->announce(SubmissionFailed::UNAVAILABLE, [$e->getMessage()]);
 
             return;
         }
 
         // credentials rejected, permission denied: retrying will not help
+        $this->freeLock(SubmissionLock::FAILED);
         $this->announce(SubmissionFailed::ERROR, [$e->getMessage()]);
+    }
+
+    /**
+     * @param  mixed  $result  what submitDocuments() returned
+     */
+    protected function hasRows($result) : bool
+    {
+        return is_array($result) && collect(data_get($result, 'myinvois_documents', []))->isNotEmpty();
     }
 
     /**
@@ -464,6 +635,10 @@ class SubmitDocuments implements ShouldBeEncrypted, ShouldQueue
 
             // a retry of this job (a 429 on the rest of the batch) must not send them again
             $this->store()->put($this->restoredKey(), array_values(array_unique($this->recoveredNumbers)), static::SETTLED_SECONDS);
+
+            // their parents are settled: freed before the app hears of it, while the rest of
+            // the batch may still be waiting
+            $this->freeLock(SubmissionLock::ACCEPTED, $this->referencesFor(array_merge(...array_values($restored))));
 
             foreach ($restored as $uid => $documentNumbers) {
                 $numbers = ($this->documentModel())::query()
@@ -624,6 +799,8 @@ class SubmitDocuments implements ShouldBeEncrypted, ShouldQueue
         });
 
         $this->postingSet = true;
+
+        if ($this->job instanceof SyncJob) static::$postedInline[$this->lockOwner] = true;
     }
 
     /**
@@ -667,6 +844,7 @@ class SubmitDocuments implements ShouldBeEncrypted, ShouldQueue
             return;
         }
 
+        $this->freeLock(SubmissionLock::ACCEPTED);
         $this->announceAccepted($numbers, $uid);
     }
 
@@ -764,6 +942,9 @@ class SubmitDocuments implements ShouldBeEncrypted, ShouldQueue
     protected function retryLater(int $seconds) : void
     {
         $this->forgetRun(afterPostStarted: true);
+
+        // nothing re-runs a released sync job: do not leave the parents held for it
+        if ($this->runsInline()) $this->freeLock(SubmissionLock::GIVEN_UP);
 
         $this->release($seconds);
     }
