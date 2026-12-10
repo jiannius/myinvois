@@ -1,6 +1,7 @@
 # Plan: durable "send in flight" mark (#35)
 
-Status: proposal, no code yet. The migration and the public API are TJ's call (see Open questions).
+Status: **approved by TJ on 2026-12-10**, with the recommended answer to all seven questions (see
+[Decisions on the questions](#decisions-on-the-questions)). Built phase by phase into `dev`.
 
 ## Decisions first
 
@@ -422,7 +423,10 @@ releasing a caller-passed owner for everyone. The plan does neither.
 - No host app calls `forParents($parents, $owner)` with its own owner today: neither app reviewed
   does. The plan keeps that path compatible anyway.
 
-## Open questions for TJ
+## Decisions on the questions
+
+TJ approved every recommendation below (2026-12-10): Q1 yes, Q2 default connection with an optional
+`lock_connection`, Q3 names as proposed, Q4 yes, Q5 yes, Q6 shorten, Q7 no.
 
 - **Q1. A new table `myinvois_submission_locks` (composite primary key, rows kept)?**
   Recommended: yes, as specified in §1.
