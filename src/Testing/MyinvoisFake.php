@@ -3,10 +3,12 @@
 namespace Jiannius\Myinvois\Testing;
 
 use GuzzleHttp\Psr7\Response as Psr7Response;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
+use Jiannius\Myinvois\Exceptions\MyinvoisException;
 use Jiannius\Myinvois\Helpers\UBL;
 use Jiannius\Myinvois\Models\MyinvoisDocument;
 use Jiannius\Myinvois\Myinvois;
@@ -127,6 +129,7 @@ class MyinvoisFake extends Myinvois
 
         $documents = collect($documents)->values()->all();
         $this->postStarted = false;
+        $this->lockKept = false;
 
         $this->assertParentsCover($documents);
         UBL::assertDescriptionLengths($documents);
@@ -135,6 +138,7 @@ class MyinvoisFake extends Myinvois
         $preprod = (bool) $this->getSettings('preprod');
         $parents = $this->parentsOf($documents);
         $owner = $this->lockOwner;
+        $holds = $this->holderReleases && $owner;
 
         if ($parents) {
             try {
@@ -144,7 +148,7 @@ class MyinvoisFake extends Myinvois
                 SubmissionLock::assertSubmittable($parents, $preprod);
             }
             catch (\Throwable $e) {
-                if ($owner) SubmissionLock::release($parents, $preprod, $owner);
+                if ($owner && ! $holds) SubmissionLock::release($parents, $preprod, $owner);
 
                 throw $e;
             }
@@ -162,8 +166,14 @@ class MyinvoisFake extends Myinvois
 
             $created = $this->persistSubmitted($response, $documents);
         }
+        catch (\Throwable $e) {
+            // the real client's rule for what a holder of the lock does with it
+            $this->lockKept = $e instanceof MyinvoisException ? $e->mayHaveReachedMyinvois() : $e::class !== \Exception::class;
+
+            throw $e;
+        }
         finally {
-            if ($owner) SubmissionLock::release($parents, $preprod, $owner);
+            if ($owner && ! $holds) SubmissionLock::release($parents, $preprod, $owner);
         }
 
         return $created->isNotEmpty()
@@ -266,6 +276,20 @@ class MyinvoisFake extends Myinvois
     }
 
     // ---- assertions ----------------------------------------------------
+
+    /**
+     * The parent's submission lock is held (claimed, queued or in flight). It reads only, so
+     * asserting locks nothing. $preprod defaults to the parent's client (clientFor()).
+     */
+    public function assertSubmissionHeld(Model $parent, ?bool $preprod = null) : void
+    {
+        $preprod ??= (bool) static::clientFor($parent)->getSettings('preprod');
+
+        PHPUnit::assertTrue(
+            SubmissionLock::visiblyHeld([$parent], $preprod),
+            'Expected the submission lock of ['.$parent->getMorphClass().' '.$parent->getKey().'] to be held, but it was not.',
+        );
+    }
 
     public function assertSubmitted(?callable $callback = null) : void
     {

@@ -14,9 +14,9 @@ class MyinvoisInFlightException extends MyinvoisException
     /**
      * @param  array<int, array{type: string, id: mixed}>  $references  the parents that were refused
      */
-    public function __construct(string $message = '', protected array $references = [])
+    public function __construct(string $message = '', protected array $references = [], ?\Throwable $previous = null)
     {
-        parent::__construct($message);
+        parent::__construct($message, previous: $previous);
     }
 
     /**
