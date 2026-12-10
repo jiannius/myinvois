@@ -141,6 +141,118 @@ class SubmissionLockTable
     }
 
     /**
+     * Extend the owner's marks to $until, only if it holds every one of them (unreleased,
+     * unexpired). Unlike take(), a free or lapsed row is not taken. All or nothing, and
+     * locking like take(): rows in the order given, none when another owner visibly holds one.
+     *
+     * @param  array<string, array{type: string, id: mixed}>  $references  lock key => reference, in lock order
+     * @return string|null  the lock key of a parent the owner does not hold (nothing is changed then)
+     *
+     * @throws MyinvoisInFlightException on a lock-wait timeout or deadlock outside any transaction
+     */
+    public static function keep(array $references, bool $preprod, string $owner, CarbonInterface $until) : ?string
+    {
+        $nested = static::connection()->transactionLevel() > 0;
+        $current = null;
+
+        try {
+            foreach ($references as $key => $reference) {
+                $current = $reference;
+                $row = static::row($reference, $preprod)->first();
+
+                if ($row && static::heldByAnother($row, $owner)) return $key;
+            }
+
+            return static::connection()->transaction(function () use ($references, $preprod, $owner, $until, &$current) {
+                $rows = [];
+
+                foreach ($references as $key => $reference) {
+                    $current = $reference;
+                    $rows[$key] = static::lockRow($reference, $preprod);
+
+                    if (! static::held($rows[$key]) || $rows[$key]->owner !== $owner) return $key;
+                }
+
+                foreach ($references as $key => $reference) {
+                    static::row($reference, $preprod)
+                        ->update(['expires_at' => $until->max(Carbon::parse($rows[$key]->expires_at)), 'updated_at' => now()]);
+                }
+
+                return null;
+            });
+        }
+        catch (\Throwable $e) {
+            if ($nested || ! $current || ! (new static)->causedByConcurrencyError($e)) throw $e;
+
+            throw new MyinvoisInFlightException('This document is being changed by another request. Please try again.', [$current], $e);
+        }
+    }
+
+    /**
+     * Whether any parent is held, for a guard around an edit. Outside a transaction a plain
+     * read. Inside one, a plain read may be an old snapshot, so a free row is also locked
+     * until the transaction ends (a claim then waits for the caller's save) and read again:
+     * held, or used since the plain read, counts as held. A visibly held parent is answered
+     * without locking, as a locked row makes its holder's release() wait.
+     *
+     * @param  array<string, array{type: string, id: mixed}>  $references  lock key => reference, in lock order
+     */
+    public static function guard(array $references, bool $preprod) : bool
+    {
+        $seen = static::read($references, $preprod);
+
+        foreach ($seen as $row) {
+            if ($row && static::held($row)) return true;
+        }
+
+        if (static::connection()->transactionLevel() === 0) return false;
+
+        foreach ($references as $key => $reference) {
+            $row = static::lockRow($reference, $preprod);
+
+            if (static::held($row) || static::changed($seen[$key], $row)) return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether any parent is held, as a plain read sees it: no locks, no writes.
+     *
+     * @param  array<string, array{type: string, id: mixed}>  $references
+     */
+    public static function visiblyHeld(array $references, bool $preprod) : bool
+    {
+        foreach (static::read($references, $preprod) as $row) {
+            if ($row && static::held($row)) return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * Release the mark whoever holds it, keeping $meta on the row. Record locks only.
+     *
+     * @param  array{type: string, id: mixed}  $reference
+     * @return bool  false when nobody held it (nothing is written then)
+     */
+    public static function releaseHeld(array $reference, bool $preprod, array $meta) : bool
+    {
+        return static::connection()->transaction(function () use ($reference, $preprod, $meta) {
+            if (! static::held(static::lockRow($reference, $preprod))) return false;
+
+            static::row($reference, $preprod)->update([
+                'released_at' => now(),
+                'outcome' => SubmissionLock::RELEASED,
+                'meta' => json_encode($meta, JSON_THROW_ON_ERROR),
+                'updated_at' => now(),
+            ]);
+
+            return true;
+        });
+    }
+
+    /**
      * Put the owner's mark back after a rollback erased it, unless someone else holds the
      * parent by now. Single statements and no transaction: it runs inside a rollback
      * callback, where committing one would fire the callbacks of the work being undone.
@@ -183,7 +295,7 @@ class SubmissionLockTable
      *
      * @param  iterable<array{type: string, id: mixed}>  $references
      */
-    public static function shorten(iterable $references, bool $preprod, string $owner, CarbonInterface $until) : void
+    public static function shorten(iterable $references, bool $preprod, string $owner, CarbonInterface $until, ?string $outcome = SubmissionLock::AMBIGUOUS) : void
     {
         foreach ($references as $reference) {
             static::insertIfMissing($reference, $preprod);
@@ -192,7 +304,7 @@ class SubmissionLockTable
                 ->where('owner', $owner)
                 ->whereNull('released_at')
                 ->where('expires_at', '>', $until)
-                ->update(['expires_at' => $until, 'outcome' => SubmissionLock::AMBIGUOUS, 'updated_at' => now()]);
+                ->update(['expires_at' => $until, 'outcome' => $outcome, 'updated_at' => now()]);
         }
     }
 

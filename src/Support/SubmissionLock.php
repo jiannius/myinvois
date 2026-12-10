@@ -44,6 +44,9 @@ class SubmissionLock
 
     public const GIVEN_UP = 'given_up';
 
+    /** Released by the app or by hand, not by the job: a queued job then does not send. */
+    public const RELEASED = 'released';
+
     /**
      * The outcomes only a job writes: a mark of its own released with anything else (or with
      * nothing) was released by somebody else, and the job must not send.
@@ -173,6 +176,103 @@ class SubmissionLock
     }
 
     /**
+     * Extend the owner's marks to $seconds from now, only while it still holds every parent.
+     * Nothing is taken: a lapsed or released mark is refused. A cache lock cannot be
+     * extended, so there it only checks (and keeps the life it was claimed with).
+     *
+     * @internal
+     *
+     * @param  iterable<Model>  $parents
+     *
+     * @throws MyinvoisInFlightException
+     */
+    public static function keep(iterable $parents, bool $preprod, string $owner, int $seconds) : void
+    {
+        $parents = static::unique($parents, $preprod);
+        $held = null;
+
+        if (static::durable()) {
+            $held = SubmissionLockTable::keep(static::references($parents), $preprod, $owner, now()->addSeconds($seconds));
+        }
+        else {
+            foreach (array_keys($parents) as $key) {
+                if (static::store()->restoreLock($key, $owner)->isOwnedByCurrentProcess()) continue;
+
+                $held = $key;
+                break;
+            }
+        }
+
+        if ($held !== null) {
+            throw static::inFlight('The submission lock of this document is no longer held by this claim. Claim it again and rebuild the documents.', $parents[$held]);
+        }
+    }
+
+    /**
+     * Whether any parent's lock is held, for a guard around an edit (see
+     * SubmissionLockTable::guard()). A cache lock is only read.
+     *
+     * @internal
+     *
+     * @param  iterable<Model>  $parents
+     */
+    public static function guard(iterable $parents, bool $preprod) : bool
+    {
+        if (! static::durable()) return static::visiblyHeld($parents, $preprod);
+
+        return SubmissionLockTable::guard(static::references(static::unique($parents, $preprod)), $preprod);
+    }
+
+    /**
+     * Whether any parent's lock is held, without taking or locking anything.
+     *
+     * @internal
+     *
+     * @param  iterable<Model>  $parents
+     */
+    public static function visiblyHeld(iterable $parents, bool $preprod) : bool
+    {
+        $parents = static::unique($parents, $preprod);
+
+        if (static::durable()) return SubmissionLockTable::visiblyHeld(static::references($parents), $preprod);
+
+        foreach (array_keys($parents) as $key) {
+            if (static::cacheHeld($key)) return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * Release a parent's lock whoever holds it. $meta is kept on the row; a cache lock has
+     * nowhere to keep it, so it is logged.
+     *
+     * @internal
+     *
+     * @return bool  false when nobody held it
+     */
+    public static function releaseHeld(Model $parent, bool $preprod, array $meta) : bool
+    {
+        $reference = static::reference($parent);
+
+        if (static::durable()) return SubmissionLockTable::releaseHeld($reference, $preprod, $meta);
+
+        $key = static::key($parent, $preprod);
+
+        if (! static::cacheHeld($key)) return false;
+
+        static::store()->lock($key)->forceRelease();
+
+        Log::warning('MyInvois: a submission lock held in the cache was released by hand; the release meta is not stored (run php artisan migrate).', [
+            'parent_type' => $reference['type'],
+            'parent_id' => (string) $reference['id'],
+            'meta' => $meta,
+        ]);
+
+        return true;
+    }
+
+    /**
      * Free the locks held by the owner. Locks held by anyone else are left alone. $outcome
      * says why (a queued job's, see JOB_OUTCOMES); the cache lock has nowhere to keep it.
      *
@@ -211,12 +311,12 @@ class SubmissionLock
      *
      * @param  iterable<Model|array{type: string, id: mixed}>  $parents
      */
-    public static function shorten(iterable $parents, bool $preprod, string $owner) : void
+    public static function shorten(iterable $parents, bool $preprod, string $owner, ?string $outcome = self::AMBIGUOUS) : void
     {
         try {
             if (! static::durable()) return;
 
-            SubmissionLockTable::shorten(static::references(static::unique($parents, $preprod)), $preprod, $owner, now()->addSeconds(static::seconds()));
+            SubmissionLockTable::shorten(static::references(static::unique($parents, $preprod)), $preprod, $owner, now()->addSeconds(static::seconds()), $outcome);
         }
         catch (\Throwable $e) {
             if (SubmissionLockTable::connection()->transactionLevel() > 0) throw $e;
@@ -358,6 +458,13 @@ class SubmissionLock
     protected static function store() : Repository
     {
         return Cache::store(config('services.myinvois.lock_store'));
+    }
+
+    /** Whether anybody holds the cache lock. A read: it takes nothing. */
+    protected static function cacheHeld(string $key) : bool
+    {
+        // what Lock::isLocked() does, which not every Laravel 13 release has
+        return (fn () => $this->getCurrentOwner())->call(static::store()->lock($key)) !== null;
     }
 
     /**

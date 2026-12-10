@@ -5,6 +5,7 @@ namespace Jiannius\Myinvois\Tests\Feature;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Jiannius\Myinvois\Exceptions\MyinvoisInFlightException;
+use Jiannius\Myinvois\Myinvois;
 use Jiannius\Myinvois\MyinvoisServiceProvider;
 use Jiannius\Myinvois\Support\SubmissionLock;
 use Jiannius\Myinvois\Tests\Fixtures\Order;
@@ -383,6 +384,111 @@ class MySqlSubmissionLockTest extends Orchestra
         $other->rollBack();
 
         SubmissionLock::release([$free], false, SubmissionLock::acquire([$free], false));
+    }
+
+    // ---- the guard around an edit, and the hand unlock -------------------
+
+    /** Claim on another connection, so it is committed whatever this one's transaction does. */
+    protected function claimElsewhere(Order $order) : string
+    {
+        config()->set('services.myinvois.lock_connection', 'mysql_other');
+        $owner = SubmissionLock::acquire([$order], false);
+        config()->set('services.myinvois.lock_connection', null);
+
+        return $owner;
+    }
+
+    #[Test]
+    public function held_inside_a_transaction_takes_record_locks_only() : void
+    {
+        $this->seedRows('a', 'm', 'z');
+
+        DB::beginTransaction();
+
+        $this->assertFalse(Myinvois::submissionHeld($this->order('m'), false));
+        $this->assertSame(['X,REC_NOT_GAP'], $this->recordLocks(), 'existing row');
+
+        $this->assertFalse(Myinvois::submissionHeld($this->order('c'), false));
+        $this->assertSame(['X,REC_NOT_GAP'], $this->recordLocks(), 'new row');
+    }
+
+    #[Test]
+    public function a_visibly_held_parent_reads_as_held_without_a_lock() : void
+    {
+        $this->seedRows('a', 'b');
+        $this->claimElsewhere($this->order('b'));
+
+        DB::beginTransaction();
+
+        $this->assertTrue(Myinvois::submissionHeld([$this->order('a'), $this->order('b')], false));
+        $this->assertSame([], $this->recordLocks());
+    }
+
+    #[Test]
+    #[DataProvider('priorRows')]
+    public function a_claim_waits_for_a_guard_s_transaction_and_is_refused_when_it_outlasts_it(bool $existing) : void
+    {
+        if ($existing) $this->seedRows('a');
+
+        $order = $this->order('a');
+        DB::connection('mysql_other')->statement('set session innodb_lock_wait_timeout = 1');
+        DB::beginTransaction();
+        $this->assertFalse(Myinvois::submissionHeld($order, false));
+
+        $started = microtime(true);
+        $e = $this->expectInFlight(fn () => $this->claimElsewhere($order));
+
+        $this->assertGreaterThan(0.9, microtime(true) - $started, 'it waited for the guard');
+        $this->assertStringContainsString('try again', $e->getMessage());
+
+        DB::commit();
+        $this->assertNotEmpty($this->claimElsewhere($order));
+    }
+
+    #[Test]
+    #[DataProvider('priorRows')]
+    public function a_send_finished_since_the_snapshot_reads_as_held(bool $existing) : void
+    {
+        $order = $this->order('a');
+
+        if ($existing) {
+            $this->seedRows('a');
+            sleep(1);
+        }
+
+        $this->beginWithSnapshot();
+        $this->otherSend($order);
+
+        $this->assertTrue(Myinvois::submissionHeld($order, false));
+        DB::rollBack();
+
+        $this->beginWithSnapshot();
+        $this->assertFalse(Myinvois::submissionHeld($order, false), 'nothing happened since this one');
+    }
+
+    #[Test]
+    public function the_hand_unlock_and_queueing_under_a_claim_take_no_gap_locks() : void
+    {
+        $this->seedRows('a', 'm', 'z');
+        $owner = SubmissionLock::acquire([$this->order('m')], false);
+
+        DB::beginTransaction();
+
+        SubmissionLock::keep([$this->order('m')], false, $owner, 4000);
+        $this->assertSame(['X,REC_NOT_GAP'], $this->recordLocks(), 'keep');
+        $this->expectInFlight(fn () => SubmissionLock::keep([$this->order('c')], false, $owner, 4000));
+        $this->assertSame(['X,REC_NOT_GAP'], $this->recordLocks(), 'keep of a parent never claimed');
+
+        $this->assertTrue(Myinvois::releaseSubmissionLock($this->order('m'), false, ['user_id' => 7]));
+        $this->assertSame(['X,REC_NOT_GAP'], $this->recordLocks(), 'release of a held row');
+        $this->assertFalse(Myinvois::releaseSubmissionLock($this->order('p'), false));
+        $this->assertSame(['X,REC_NOT_GAP'], $this->recordLocks(), 'release of a parent never claimed');
+
+        DB::commit();
+
+        $meta = json_decode(DB::table('myinvois_submission_locks')->where('parent_id', 'm')->value('meta'), true);
+        $this->assertSame(7, $meta['user_id']);
+        $this->assertArrayHasKey('released_at', $meta);
     }
 
     #[Test]

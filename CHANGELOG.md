@@ -4,6 +4,22 @@
 
 The "send in flight" lock is now durable, and a queued send holds it until it has an outcome.
 
+### Added
+
+- `Myinvois::claimSubmission($parents)` takes the submission lock of several documents (all or
+  nothing) before you build them, and returns a token. `queueSubmission(..., owner: $token)` queues
+  under it, and refuses (`MyinvoisInFlightException`) when the claim has lapsed, was released or is
+  not for those documents. A claim can queue once. `releaseSubmission($parents, $token)` frees what
+  you did not queue.
+- `Myinvois::submissionHeld($parent)` answers whether a send holds the lock, also inside a database
+  transaction, where a "no" holds until the transaction ends. It takes one model or several.
+- `$model->isMyinvoisSubmissionHeld()` and `$model->isMyinvoisSendLocked()` (held, or a pending
+  submit attempt) on `HasMyinvoisDocument`.
+- `Myinvois::releaseSubmissionLock($parent, meta: [...])` frees a lock by hand when its job is lost.
+  A job that has not started sending then sends nothing; a send already under way cannot be recalled.
+- `Myinvois::fake()->assertSubmissionHeld($parent)`.
+- Without the new table these use the cache lock, and releasing it does not stop a queued job.
+
 ### Upgrade notes
 
 - Run `php artisan migrate`, then `php artisan queue:restart`, in that order. The new migration adds

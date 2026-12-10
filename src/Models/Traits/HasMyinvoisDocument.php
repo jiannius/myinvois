@@ -126,6 +126,24 @@ trait HasMyinvoisDocument
     }
 
     /**
+     * Whether a submission of this model is queued or in flight: see Myinvois::submissionHeld().
+     */
+    public function isMyinvoisSubmissionHeld(?bool $preprod = null) : bool
+    {
+        return \Jiannius\Myinvois\Myinvois::submissionHeld($this, $preprod);
+    }
+
+    /**
+     * The one guard before an edit or a void: a submission is queued or in flight, or an
+     * earlier one may have reached MyInvois unrecorded. Call it inside the transaction that
+     * saves the change.
+     */
+    public function isMyinvoisSendLocked(?bool $preprod = null) : bool
+    {
+        return $this->isMyinvoisSubmissionHeld($preprod) || $this->hasPendingMyinvoisAttempt($preprod);
+    }
+
+    /**
      * Close this model's pending submit attempts after a person checked the MyInvois portal:
      * see Myinvois::releasePendingAttempts().
      */
