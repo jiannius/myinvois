@@ -1228,6 +1228,8 @@ class Myinvois
         }
         finally {
             if ($owner && ! $keepLock) SubmissionLock::release($parents, $preprod, $owner);
+            // kept: it must also outlive a rollback of the caller's transaction
+            elseif ($owner) SubmissionLock::holdThroughRollback($parents, $preprod, $owner);
         }
 
         if ($myinvoisDocuments) {

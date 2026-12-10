@@ -3,7 +3,6 @@
 namespace Jiannius\Myinvois\Tests\Feature;
 
 use Illuminate\Http\Client\ConnectionException;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Jiannius\Myinvois\Enums\Status;
 use Jiannius\Myinvois\Exceptions\MyinvoisInFlightException;
@@ -46,17 +45,6 @@ class ParentLinkAndLockTest extends TestCase
                 ])->all(),
             ]),
         ]);
-    }
-
-    protected function lockIsFree(Order $order, bool $preprod = false) : bool
-    {
-        $lock = Cache::lock(SubmissionLock::key($order, $preprod), 5);
-
-        if (! $lock->get()) return false;
-
-        $lock->release();
-
-        return true;
     }
 
     // ---- linking -------------------------------------------------------

@@ -5,14 +5,16 @@ namespace Jiannius\Myinvois\Support;
 use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Sleep;
 use Jiannius\Myinvois\Enums\Status;
 use Jiannius\Myinvois\Exceptions\MyinvoisInFlightException;
 use Jiannius\Myinvois\Models\MyinvoisDocument;
 
 /**
- * The in-flight lock: one cache lock per parent model and environment, so the same
- * document cannot reach LHDN twice at once. No migration, no extra Status case.
+ * The in-flight lock: one lock per parent model and environment, so the same document
+ * cannot reach LHDN twice at once. It is a row in myinvois_submission_locks (migration
+ * 005), which a cache:clear does not free; without that table it is a cache lock.
  *
  * A submission takes the locks of all its parents (all or nothing) under one owner
  * token. The token can travel in a queue payload: the worker proves ownership with
@@ -31,6 +33,8 @@ class SubmissionLock
 
     public const RETAKE_SLEEP_MS = 200;
 
+    protected static bool $warned = false;
+
     /**
      * Seconds a lock lives if nothing releases it.
      */
@@ -42,36 +46,76 @@ class SubmissionLock
     }
 
     /**
-     * The cache lock key for a parent in an environment.
+     * Whether locks are kept in the table: false until migration 005 has run.
+     */
+    public static function durable() : bool
+    {
+        if (SubmissionLockTable::exists()) return true;
+
+        if (! static::$warned) {
+            static::$warned = true;
+
+            Log::warning('MyInvois: the submission lock table is missing, so locks live in the cache and a cache clear frees them. Run php artisan migrate.');
+        }
+
+        return false;
+    }
+
+    /**
+     * Forget what durable() has remembered. For tests that drop the table.
+     */
+    public static function forgetDurable() : void
+    {
+        static::$warned = false;
+
+        SubmissionLockTable::forget();
+    }
+
+    /**
+     * The name of a parent's lock in an environment: its cache key without the table, and the
+     * order claims are taken in either way.
      */
     public static function key(Model|array $parent, bool $preprod) : string
     {
-        $reference = $parent instanceof Model ? ParentReference::make($parent) : $parent;
+        $reference = static::reference($parent);
 
         return 'myinvois:submit:'.($preprod ? 'preprod' : 'prod').':'.$reference['type'].':'.$reference['id'];
     }
 
     /**
-     * Take the lock of every parent, all or nothing, and return the owner token.
+     * Take the lock of every parent, all or nothing, and return the owner token. A lock
+     * nothing releases lives for $seconds (default lock_seconds).
      *
      * @param  iterable<Model>  $parents
      *
      * @throws MyinvoisInFlightException when any lock is already held
      */
-    public static function acquire(iterable $parents, bool $preprod) : string
+    public static function acquire(iterable $parents, bool $preprod, ?int $seconds = null) : string
     {
         $owner = bin2hex(random_bytes(16));
+        $seconds = $seconds > 0 ? $seconds : static::seconds();
+        $parents = static::unique($parents, $preprod);
+        $message = 'This document is already being submitted to MyInvois. Please wait for it to finish.';
+
+        if (static::durable()) {
+            $held = SubmissionLockTable::take(static::references($parents), $preprod, $owner, now()->addSeconds($seconds));
+
+            if ($held !== null) throw static::inFlight($message, $parents[$held]);
+
+            return $owner;
+        }
+
         $taken = [];
 
-        foreach (static::unique($parents, $preprod) as $key => $parent) {
-            if (static::store()->lock($key, static::seconds(), $owner)->get()) {
+        foreach ($parents as $key => $parent) {
+            if (static::store()->lock($key, $seconds, $owner)->get()) {
                 $taken[] = $key;
                 continue;
             }
 
             static::forget($taken, $owner);
 
-            throw static::inFlight('This document is already being submitted to MyInvois. Please wait for it to finish.', $parent);
+            throw static::inFlight($message, $parent);
         }
 
         return $owner;
@@ -87,23 +131,99 @@ class SubmissionLock
      */
     public static function ensure(iterable $parents, bool $preprod, string $owner) : void
     {
-        foreach (static::unique($parents, $preprod) as $key => $parent) {
+        $parents = static::unique($parents, $preprod);
+        $message = 'This document is already being submitted to MyInvois. Please wait for it to finish.';
+
+        if (static::durable()) {
+            $references = static::references($parents);
+
+            $held = static::retry(function () use ($references, $preprod, $owner) {
+                return SubmissionLockTable::take($references, $preprod, $owner, now()->addSeconds(static::seconds()));
+            });
+
+            if ($held !== null) throw static::inFlight($message, $parents[$held]);
+
+            return;
+        }
+
+        foreach ($parents as $key => $parent) {
             if (static::store()->restoreLock($key, $owner)->isOwnedByCurrentProcess()) continue;
 
-            if (! static::retake($key, $owner)) {
-                throw static::inFlight('This document is already being submitted to MyInvois. Please wait for it to finish.', $parent);
-            }
+            $held = static::retry(fn () => static::store()->lock($key, static::seconds(), $owner)->get() ? null : $key);
+
+            if ($held !== null) throw static::inFlight($message, $parent);
         }
     }
 
     /**
      * Free the locks held by the owner. Locks held by anyone else are left alone.
      *
+     * A table release that fails outside a transaction is only reported, so it cannot turn a
+     * submission LHDN accepted into a failure: the mark lapses at its expiry. Inside a
+     * transaction it is thrown, as a deadlock there has already rolled the caller back.
+     *
      * @param  iterable<Model|array{type: string, id: mixed}>  $parents  models or references
      */
     public static function release(iterable $parents, bool $preprod, string $owner) : void
     {
-        static::forget(array_keys(static::unique($parents, $preprod)), $owner);
+        $parents = static::unique($parents, $preprod);
+        $durable = null;
+
+        try {
+            $durable = static::durable();
+
+            if ($durable) SubmissionLockTable::release(static::references($parents), $preprod, $owner);
+            else static::forget(array_keys($parents), $owner);
+        }
+        catch (\Throwable $e) {
+            // a cache lock fails as it always has
+            if ($durable === false || SubmissionLockTable::connection()->transactionLevel() > 0) throw $e;
+
+            report($e);
+        }
+    }
+
+    /**
+     * For a lock that is being KEPT (LHDN may hold the documents): a mark written inside the
+     * caller's transaction would be erased by its rollback, unlike a cache lock, so put it
+     * back when that happens, for lock_seconds. Never throws.
+     *
+     * Not covered: an inner transaction that commits before an outer one rolls back, as
+     * Laravel then drops the rollback callback.
+     *
+     * @internal
+     *
+     * @param  iterable<Model|array{type: string, id: mixed}>  $parents
+     */
+    public static function holdThroughRollback(iterable $parents, bool $preprod, string $owner) : void
+    {
+        try {
+            if (! static::durable()) return;
+
+            $connection = SubmissionLockTable::connection();
+
+            if ($connection->transactionLevel() === 0) return;
+
+            $references = static::references(static::unique($parents, $preprod));
+            $until = now()->addSeconds(static::seconds());
+
+            $restore = function () use (&$restore, $connection, $references, $preprod, $owner, $until) {
+                try {
+                    foreach ($references as $reference) SubmissionLockTable::restore($reference, $preprod, $owner, $until);
+
+                    // only an inner transaction rolled back: an outer one can still undo this
+                    if ($connection->transactionLevel() > 0) $connection->afterRollBack($restore);
+                }
+                catch (\Throwable $e) {
+                    report($e);
+                }
+            };
+
+            $connection->afterRollBack($restore);
+        }
+        catch (\Throwable $e) {
+            report($e);
+        }
     }
 
     /**
@@ -142,23 +262,41 @@ class SubmissionLock
     }
 
     /**
-     * Take a lapsed lock back, waiting briefly (a bounded number of tries, not the clock, so it
-     * cannot spin under a frozen test clock) while someone else holds it.
+     * Run a take (null once it succeeds, else what is held), waiting briefly (a bounded
+     * number of tries, not the clock, so it cannot spin under a frozen test clock) while
+     * someone else holds it.
      */
-    protected static function retake(string $key, string $owner) : bool
+    protected static function retry(\Closure $take) : ?string
     {
         for ($try = 0; ; $try++) {
-            if (static::store()->lock($key, static::seconds(), $owner)->get()) return true;
+            $held = $take();
 
-            if ($try >= static::RETAKE_TRIES) return false;
+            if ($held === null || $try >= static::RETAKE_TRIES) return $held;
 
             Sleep::usleep(static::RETAKE_SLEEP_MS * 1000);
         }
     }
 
-    protected static function inFlight(string $message, Model $parent) : MyinvoisInFlightException
+    protected static function inFlight(string $message, Model|array $parent) : MyinvoisInFlightException
     {
-        return new MyinvoisInFlightException($message, [ParentReference::make($parent)]);
+        return new MyinvoisInFlightException($message, [static::reference($parent)]);
+    }
+
+    /**
+     * @return array{type: string, id: mixed}
+     */
+    protected static function reference(Model|array $parent) : array
+    {
+        return $parent instanceof Model ? ParentReference::make($parent) : $parent;
+    }
+
+    /**
+     * @param  array<string, Model|array{type: string, id: mixed}>  $parents  keyed by lock key
+     * @return array<string, array{type: string, id: mixed}>
+     */
+    protected static function references(array $parents) : array
+    {
+        return array_map(static::reference(...), $parents);
     }
 
     protected static function store() : Repository
