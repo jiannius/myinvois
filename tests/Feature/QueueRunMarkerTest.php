@@ -84,17 +84,6 @@ class QueueRunMarkerTest extends TestCase
         return Http::recorded(fn ($request) => $request->method() === 'POST' && str_contains($request->url(), 'documentsubmissions'))->count();
     }
 
-    protected function lockIsFree(Order $order) : bool
-    {
-        $lock = Cache::lock(SubmissionLock::key($order, false), 5);
-
-        if (! $lock->get()) return false;
-
-        $lock->release();
-
-        return true;
-    }
-
     #[Test]
     public function the_marker_flips_to_posting_just_before_the_post_goes_out() : void
     {

@@ -2,7 +2,6 @@
 
 namespace Jiannius\Myinvois\Tests\Feature;
 
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
@@ -73,17 +72,6 @@ class QueueHardeningTest extends TestCase
         $job->withFakeQueueInteractions();
 
         return $job;
-    }
-
-    protected function lockIsFree(Order $order) : bool
-    {
-        $lock = Cache::lock(SubmissionLock::key($order, false), 5);
-
-        if (! $lock->get()) return false;
-
-        $lock->release();
-
-        return true;
     }
 
     protected function posts() : int

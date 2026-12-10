@@ -5,7 +5,6 @@ namespace Jiannius\Myinvois\Tests\Feature;
 use Illuminate\Contracts\Queue\ShouldBeEncrypted;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Queue\NullQueue;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
@@ -60,17 +59,6 @@ class QueuedSubmissionTest extends TestCase
         $job->withFakeQueueInteractions();
 
         return $job;
-    }
-
-    protected function lockIsFree(Order $order, bool $preprod = false) : bool
-    {
-        $lock = Cache::lock(SubmissionLock::key($order, $preprod), 5);
-
-        if (! $lock->get()) return false;
-
-        $lock->release();
-
-        return true;
     }
 
     protected function posts() : int
