@@ -470,7 +470,7 @@ class QueuedSubmissionTest extends TestCase
         $this->assertSame(0, $this->posts());
         $job->assertReleased(RateLimiter::availableIn($key));
         Event::assertNotDispatched(SubmissionFailed::class);
-        $this->assertTrue($this->lockIsFree($order), 'freed so the retry can retake it');
+        $this->assertFalse($this->lockIsFree($order), 'held across the release');
     }
 
     #[Test]

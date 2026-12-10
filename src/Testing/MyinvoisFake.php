@@ -135,6 +135,7 @@ class MyinvoisFake extends Myinvois
         $preprod = (bool) $this->getSettings('preprod');
         $parents = $this->parentsOf($documents);
         $owner = $this->lockOwner;
+        $holds = $this->holderReleases && $owner;
 
         if ($parents) {
             try {
@@ -144,7 +145,7 @@ class MyinvoisFake extends Myinvois
                 SubmissionLock::assertSubmittable($parents, $preprod);
             }
             catch (\Throwable $e) {
-                if ($owner) SubmissionLock::release($parents, $preprod, $owner);
+                if ($owner && ! $holds) SubmissionLock::release($parents, $preprod, $owner);
 
                 throw $e;
             }
@@ -163,7 +164,7 @@ class MyinvoisFake extends Myinvois
             $created = $this->persistSubmitted($response, $documents);
         }
         finally {
-            if ($owner) SubmissionLock::release($parents, $preprod, $owner);
+            if ($owner && ! $holds) SubmissionLock::release($parents, $preprod, $owner);
         }
 
         return $created->isNotEmpty()

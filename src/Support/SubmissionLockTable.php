@@ -165,7 +165,7 @@ class SubmissionLockTable
      *
      * @param  iterable<array{type: string, id: mixed}>  $references
      */
-    public static function release(iterable $references, bool $preprod, string $owner) : void
+    public static function release(iterable $references, bool $preprod, string $owner, ?string $outcome = null) : void
     {
         foreach ($references as $reference) {
             // an update of a missing row would gap-lock until the caller's transaction ends
@@ -174,8 +174,35 @@ class SubmissionLockTable
             static::row($reference, $preprod)
                 ->where('owner', $owner)
                 ->whereNull('released_at')
-                ->update(['released_at' => now(), 'updated_at' => now()]);
+                ->update(['released_at' => now(), 'outcome' => $outcome, 'updated_at' => now()]);
         }
+    }
+
+    /**
+     * Move the expiry of the rows the owner holds back to $until, never forward.
+     *
+     * @param  iterable<array{type: string, id: mixed}>  $references
+     */
+    public static function shorten(iterable $references, bool $preprod, string $owner, CarbonInterface $until) : void
+    {
+        foreach ($references as $reference) {
+            static::insertIfMissing($reference, $preprod);
+
+            static::row($reference, $preprod)
+                ->where('owner', $owner)
+                ->whereNull('released_at')
+                ->where('expires_at', '>', $until)
+                ->update(['expires_at' => $until, 'outcome' => 'ambiguous', 'updated_at' => now()]);
+        }
+    }
+
+    /**
+     * @param  array<string, array{type: string, id: mixed}>  $references  keyed by lock key
+     * @return array<string, object|null>
+     */
+    public static function read(array $references, bool $preprod) : array
+    {
+        return array_map(fn ($reference) => static::row($reference, $preprod)->first(), $references);
     }
 
     protected static function claimed(string $owner, CarbonInterface $until) : array
@@ -234,7 +261,8 @@ class SubmissionLockTable
 
     protected static function row(array $reference, bool $preprod) : Builder
     {
-        return static::connection()->table(static::TABLE)->where(static::primaryKey($reference, $preprod));
+        // never a read replica: one that lags would refuse a free parent, or let a job send
+        return static::connection()->table(static::TABLE)->useWritePdo()->where(static::primaryKey($reference, $preprod));
     }
 
     protected static function primaryKey(array $reference, bool $preprod) : array
