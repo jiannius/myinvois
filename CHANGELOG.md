@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.0 (2026-12-10)
 
 The "send in flight" lock is now durable, and a queued send holds it until it has an outcome.
 
