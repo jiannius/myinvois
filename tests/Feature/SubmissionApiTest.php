@@ -3,6 +3,7 @@
 namespace Jiannius\Myinvois\Tests\Feature;
 
 use Illuminate\Http\Client\Request;
+use Illuminate\Queue\Events\JobProcessed;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -394,6 +395,36 @@ class SubmissionApiTest extends TestCase
     }
 
     #[Test]
+    public function a_cache_clear_does_not_let_a_claim_queue_twice() : void
+    {
+        // the second job would share the first one's run marker and never send
+        [$a, $b] = [OrgOrder::create(), OrgOrder::create()];
+        $owner = Myinvois::claimSubmission([$a, $b]);
+        $this->queuedUnder($owner, $a);
+        Cache::flush();
+
+        $this->assertInFlight(fn () => Myinvois::queueSubmission([$this->invoice('INV-0002')], ['INV-0002' => $b], owner: $owner));
+        $this->assertInFlight(fn () => Myinvois::queueSubmission([$this->invoice()], ['INV-0001' => $a], owner: $owner));
+
+        Queue::assertPushed(SubmitDocuments::class, 1);
+        $this->assertSame($this->at(self::HOLD), $this->row($a)->expires_at, 'the queued hold is not cut short');
+        $this->assertSame($this->at(300), $this->row($b)->expires_at);
+        $this->assertNull($this->row($b)->released_at);
+    }
+
+    #[Test]
+    public function a_parent_released_before_queueing_does_not_stop_the_rest_of_the_claim() : void
+    {
+        [$a, $b] = [OrgOrder::create(), OrgOrder::create()];
+        $owner = Myinvois::claimSubmission([$a, $b]);
+        Myinvois::releaseSubmission([$b], $owner);
+
+        $this->queuedUnder($owner, $a);
+
+        Queue::assertPushed(SubmitDocuments::class, 1);
+    }
+
+    #[Test]
     public function a_cache_store_that_keeps_nothing_does_not_block_queueing_under_a_claim() : void
     {
         config()->set('cache.stores.nothing', ['driver' => 'null']);
@@ -429,6 +460,30 @@ class SubmissionApiTest extends TestCase
 
         $this->assertSame(1, $this->postCount);
         $this->assertSame('accepted', $this->row($order)->outcome);
+    }
+
+    #[Test]
+    public function a_sync_job_that_posted_before_the_queueing_threw_cannot_be_queued_again() : void
+    {
+        Queue::swap($this->realQueue);
+        config()->set('services.myinvois.queue_connection', 'sync');
+        $this->post = fn () => Http::response('', 502);
+        Event::listen(JobProcessed::class, fn () => throw new \RuntimeException('listener broke'));
+        $order = OrgOrder::create();
+        $owner = Myinvois::claimSubmission([$order]);
+
+        try {
+            Myinvois::queueSubmission([$this->invoice()], ['INV-0001' => $order], owner: $owner);
+            $this->fail('Expected the listener to throw.');
+        }
+        catch (\RuntimeException) {
+        }
+
+        Cache::flush();
+        $e = $this->assertInFlight(fn () => Myinvois::queueSubmission([$this->invoice()], ['INV-0001' => $order], owner: $owner));
+
+        $this->assertStringContainsString('already queued', $e->getMessage());
+        $this->assertSame(1, $this->postCount);
     }
 
     #[Test]
@@ -478,6 +533,11 @@ class SubmissionApiTest extends TestCase
         $this->assertNull($row->released_at);
         $this->assertNull($row->outcome);
         $this->assertSame($this->at(300), $row->expires_at);
+
+        // the job was discarded, so the claim may queue again, and then only once
+        DB::transaction(fn () => $this->queuedUnder($owner, $order));
+        Cache::flush();
+        $this->assertInFlight(fn () => Myinvois::queueSubmission([$this->invoice()], ['INV-0001' => $order], owner: $owner));
     }
 
     // ---- releaseSubmission ---------------------------------------------
@@ -526,6 +586,64 @@ class SubmissionApiTest extends TestCase
         $this->assertCount(1, $this->failures);
         $this->assertSame(SubmissionFailed::ERROR, $this->failures[0]->reason);
         $this->assertSame('released', $this->row($order)->outcome);
+    }
+
+    #[Test]
+    #[DataProvider('releasesOfAQueuedLock')]
+    public function a_run_past_its_row_check_does_not_take_a_released_lock_again(string $how) : void
+    {
+        [$a, $b] = [OrgOrder::create(), OrgOrder::create()];
+        $owner = Myinvois::claimSubmission([$a, $b]);
+        Myinvois::queueSubmission(
+            [$this->invoice('INV-0001'), $this->invoice('INV-0002')],
+            ['INV-0001' => $a, 'INV-0002' => $b],
+            owner: $owner,
+        );
+        $job = Queue::pushed(SubmitDocuments::class)->first();
+
+        // the client is resolved after the job's row check and before ensure()
+        $released = false;
+        app()->resolving('myinvois', function () use ($how, $b, $owner, &$released) {
+            if ($released) return;
+
+            $released = true;
+
+            if ($how === 'app') Myinvois::releaseSubmission([$b], $owner);
+            else Myinvois::releaseSubmissionLock($b, preprod: false);
+        });
+
+        $this->run_($job);
+
+        $this->assertSame(0, $this->postCount);
+        $this->assertCount(1, $this->failures);
+        $this->assertSame('released', $this->row($b)->outcome);
+        $this->assertTrue($this->lockIsFree($a), 'the rest of the batch is freed, not held');
+        $job->assertNotReleased();
+    }
+
+    public static function releasesOfAQueuedLock() : array
+    {
+        return ['by the app' => ['app'], 'by hand' => ['hand']];
+    }
+
+    #[Test]
+    public function ensure_re_takes_a_lapsed_lock_and_one_released_without_an_outcome() : void
+    {
+        $order = OrgOrder::create();
+        $owner = Myinvois::claimSubmission([$order]);
+
+        SubmissionLock::release([$order], false, $owner);
+        SubmissionLock::ensure([$order], false, $owner);
+        $this->assertNull($this->row($order)->released_at);
+
+        $this->travel(300)->seconds();
+        SubmissionLock::ensure([$order], false, $owner);
+        $this->assertSame($this->at(600), $this->row($order)->expires_at);
+
+        // another owner is free to take what this one released
+        Myinvois::releaseSubmission([$order], $owner);
+        SubmissionLock::ensure([$order], false, 'someone-else');
+        $this->assertSame('someone-else', $this->row($order)->owner);
     }
 
     // ---- releaseSubmissionLock -----------------------------------------

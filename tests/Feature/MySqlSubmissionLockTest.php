@@ -478,6 +478,11 @@ class MySqlSubmissionLockTest extends Orchestra
         $this->assertSame(['X,REC_NOT_GAP'], $this->recordLocks(), 'keep');
         $this->expectInFlight(fn () => SubmissionLock::keep([$this->order('c')], false, $owner, 4000));
         $this->assertSame(['X,REC_NOT_GAP'], $this->recordLocks(), 'keep of a parent never claimed');
+        $e = $this->expectInFlight(fn () => SubmissionLock::keep([$this->order('m')], false, $owner, 4000));
+        $this->assertStringContainsString('already queued', $e->getMessage());
+        SubmissionLock::unqueue($owner, false);
+        SubmissionLock::keep([$this->order('m')], false, $owner, 4000);
+        $this->assertSame(['X,REC_NOT_GAP'], $this->recordLocks(), 'the claim row: refused, undone and set again');
 
         $this->assertTrue(Myinvois::releaseSubmissionLock($this->order('m'), false, ['user_id' => 7]));
         $this->assertSame(['X,REC_NOT_GAP'], $this->recordLocks(), 'release of a held row');
@@ -489,6 +494,19 @@ class MySqlSubmissionLockTest extends Orchestra
         $meta = json_decode(DB::table('myinvois_submission_locks')->where('parent_id', 'm')->value('meta'), true);
         $this->assertSame(7, $meta['user_id']);
         $this->assertArrayHasKey('released_at', $meta);
+    }
+
+    #[Test]
+    public function a_released_mark_is_refused_by_ensure_without_a_retry() : void
+    {
+        $order = $this->order('gone');
+        $owner = SubmissionLock::acquire([$order], false);
+        SubmissionLock::release([$order], false, $owner, SubmissionLock::RELEASED);
+
+        $e = $this->expectInFlight(fn () => SubmissionLock::ensure([$order], false, $owner));
+
+        $this->assertStringContainsString('released', $e->getMessage());
+        $this->assertSame('released', DB::table('myinvois_submission_locks')->where('parent_id', 'gone')->value('outcome'));
     }
 
     #[Test]

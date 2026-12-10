@@ -351,9 +351,10 @@ class Myinvois
         $claimed = $owner !== null;
         $used = null;
 
-        if ($claimed) {
-            // The job's run marker is named after the owner token, so a second job under the
-            // same claim would find the first one's marker and silently never send.
+        // The job's run marker is named after the owner token, so a second job under the same
+        // claim would find the first one's marker and silently never send. With the table,
+        // keep() holds that flag; without it, it is this cache entry.
+        if ($claimed && ! $marked) {
             $store = Cache::store(config('services.myinvois.lock_store'));
             $used = 'myinvois:submit-claim-used:'.$owner;
 
@@ -365,25 +366,31 @@ class Myinvois
                 );
             }
         }
-        else {
+        elseif (! $claimed) {
             $owner = SubmissionLock::acquire($models, $preprod, $marked ? SubmitDocuments::HOLD_SECONDS : null);
         }
 
         // what happens to the lock when no job will run: ours is freed, a caller's claim is
         // given back to them, cut to lock_seconds, and may queue again
-        $abandon = function () use ($models, $preprod, $owner, $claimed, $used) {
+        $abandon = function () use ($models, $preprod, $owner, $claimed, $marked, $used) {
             if (! $claimed) {
                 SubmissionLock::release($models, $preprod, $owner);
 
                 return;
             }
 
-            Cache::store(config('services.myinvois.lock_store'))->forget($used);
+            if ($marked) SubmissionLock::unqueue($owner, $preprod);
+            else Cache::store(config('services.myinvois.lock_store'))->forget($used);
+
             SubmissionLock::shorten($models, $preprod, $owner, null);
         };
 
+        // outside the try: a refusal here has changed nothing, and the queued mark it found
+        // belongs to an earlier call, so there is nothing to give back
+        if ($claimed && $marked) SubmissionLock::keep($models, $preprod, $owner, SubmitDocuments::HOLD_SECONDS);
+
         try {
-            if ($claimed) SubmissionLock::keep($models, $preprod, $owner, SubmitDocuments::HOLD_SECONDS);
+            if ($claimed && ! $marked) SubmissionLock::keep($models, $preprod, $owner, SubmitDocuments::HOLD_SECONDS);
 
             // The job runs only after the surrounding transaction commits (afterCommit) and is
             // discarded when it rolls back: nothing would ever free the locks, and the caller
@@ -447,8 +454,10 @@ class Myinvois
      * Free the parents a claim holds, e.g. those left out of queueSubmission(). Owner-checked.
      *
      * A parent already queued under this claim counts too: its job then sends nothing of its
-     * batch and fires SubmissionFailed. See releaseSubmissionLock() for what a run already
-     * under way does. Without the lock table (migration 005) a queued job is NOT stopped.
+     * batch and fires SubmissionFailed. A run already past SubmissionLock::ensure() (just
+     * before it builds and sends) cannot be recalled, and ensure() takes the lock again if
+     * somebody else has claimed and freed the parent since this release. Without the lock
+     * table (migration 005) a queued job is NOT stopped.
      *
      * @param  array<array-key, Model>  $parents
      */
@@ -490,9 +499,9 @@ class Myinvois
      * is lost (or was queued across a deploy without queue:restart). $meta (e.g. user_id,
      * reason) is kept on the lock row with released_at. Returns false when nobody held it.
      *
-     * A job still waiting to run, or to retry, then sends nothing. A run already past its
-     * lock check (building, signing, waiting for a token or in the POST) CANNOT be recalled,
-     * and may take the lock again. What then guards against a double send is the pending
+     * A job still waiting to run, or to retry, then sends nothing. A run already past
+     * SubmissionLock::ensure() (building, signing, waiting for a token or in the POST) CANNOT
+     * be recalled. What then guards against a double send is the pending
      * submit attempt, recorded just before the POST: the next submission of the parent looks
      * LHDN up before sending anything. A run that has not reached its POST has no attempt
      * yet, so only unlock a job you believe is lost.
