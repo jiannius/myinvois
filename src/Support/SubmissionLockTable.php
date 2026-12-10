@@ -19,6 +19,11 @@ use Jiannius\Myinvois\Exceptions\MyinvoisInFlightException;
  * Every locking statement is an equality on the full primary key of a row that an upsert
  * has just made sure of, so once a parent has its row MySQL takes record locks only: no
  * gap locks, and claimers that lock in the same order cannot deadlock each other.
+ *
+ * A claim reads each row twice, plainly before its transaction and then locked. Inside a
+ * caller's MySQL transaction the plain read is the caller's old snapshot, and so are the
+ * reads of the documents that follow the claim: a row that differs between the two means
+ * somebody else used it since, and what the caller reads may miss their send.
  */
 class SubmissionLockTable
 {
@@ -63,17 +68,34 @@ class SubmissionLockTable
      * lock-wait timeout inside a caller's transaction undoes only its own statement, so
      * writing as we go could leave the first parents taken.
      *
+     * A parent already visibly held is refused by the plain read, before any row is locked:
+     * a refused caller inside a transaction would otherwise keep those locks until it ends.
+     *
      * @param  array<string, array{type: string, id: mixed}>  $references  lock key => reference, in lock order
      * @return string|null  the lock key of a parent someone else holds (nothing is taken then)
      *
-     * @throws MyinvoisInFlightException on a lock-wait timeout or deadlock
+     * @throws MyinvoisInFlightException when a caller's transaction is older than another use
+     *                                   of a row, or on a lock-wait timeout or deadlock outside
+     *                                   any transaction (inside one the original error is thrown:
+     *                                   a deadlock has already undone the caller's writes)
      */
     public static function take(array $references, bool $preprod, string $owner, CarbonInterface $until) : ?string
     {
+        $nested = static::connection()->transactionLevel() > 0;
         $current = null;
+        $stale = null;
 
         try {
-            return static::connection()->transaction(function () use ($references, $preprod, $owner, $until, &$current) {
+            $seen = [];
+
+            foreach ($references as $key => $reference) {
+                $current = $reference;
+                $seen[$key] = static::row($reference, $preprod)->first();
+
+                if ($seen[$key] && static::heldByAnother($seen[$key], $owner)) return $key;
+            }
+
+            $held = static::connection()->transaction(function () use ($references, $preprod, $owner, $until, $nested, $seen, &$current, &$stale) {
                 $rows = [];
 
                 foreach ($references as $key => $reference) {
@@ -82,7 +104,13 @@ class SubmissionLockTable
 
                     // committed, not rolled back: only free rows were written, and rolling
                     // back a first insert makes MySQL gap-lock and deadlock those waiting on it
-                    if (static::held($rows[$key]) && $rows[$key]->owner !== $owner) return $key;
+                    if (static::heldByAnother($rows[$key], $owner)) return $key;
+
+                    if ($nested && $rows[$key]->owner !== $owner && static::changed($seen[$key], $rows[$key])) {
+                        $stale = $reference;
+
+                        return $key;
+                    }
                 }
 
                 foreach ($references as $key => $reference) {
@@ -99,10 +127,17 @@ class SubmissionLockTable
             });
         }
         catch (\Throwable $e) {
-            if (! $current || ! (new static)->causedByConcurrencyError($e)) throw $e;
+            if ($nested || ! $current || ! (new static)->causedByConcurrencyError($e)) throw $e;
 
-            throw new MyinvoisInFlightException('This document is being changed by another request. Please try again.', [$current]);
+            throw new MyinvoisInFlightException('This document is being changed by another request. Please try again.', [$current], $e);
         }
+
+        // thrown here, not returned as held: no retry can make the caller's snapshot newer
+        if ($stale) {
+            throw new MyinvoisInFlightException('Another request used this document since this database transaction began. Please try again.', [$stale]);
+        }
+
+        return $held;
     }
 
     /**
@@ -159,6 +194,22 @@ class SubmissionLockTable
     protected static function held(object $row) : bool
     {
         return $row->released_at === null && $row->expires_at !== null && Carbon::parse($row->expires_at)->isFuture();
+    }
+
+    protected static function heldByAnother(object $row, string $owner) : bool
+    {
+        return static::held($row) && $row->owner !== $owner;
+    }
+
+    /**
+     * Whether the locked row differs from what the plain read saw. A row that read did not
+     * see counts only once someone has owned it (this claim's own insert has no owner).
+     */
+    protected static function changed(?object $seen, object $row) : bool
+    {
+        if (! $seen) return $row->owner !== null;
+
+        return [$seen->owner, $seen->claimed_at, $seen->released_at] !== [$row->owner, $row->claimed_at, $row->released_at];
     }
 
     protected static function lockRow(array $reference, bool $preprod) : object

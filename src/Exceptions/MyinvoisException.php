@@ -15,7 +15,8 @@ use RuntimeException;
  * Only plain data is kept (status, endpoint, raw body) -- never the
  * request or response object, and never a chained Guzzle / Laravel HTTP
  * exception (its request carries the bearer token and form body) -- so the
- * exception cannot leak credentials if it is serialised, dumped or reported.
+ * exception cannot leak credentials if it is serialised, dumped or reported. A
+ * database error from the submission lock may be chained as $previous.
  */
 class MyinvoisException extends RuntimeException
 {
@@ -24,8 +25,9 @@ class MyinvoisException extends RuntimeException
         protected ?int $status = null,
         protected ?string $endpoint = null,
         protected ?string $responseBody = null,
+        ?\Throwable $previous = null,
     ) {
-        parent::__construct($message, $status ?? 0);
+        parent::__construct($message, $status ?? 0, $previous);
 
         // the endpoint is for diagnostics only: never keep a query string (it can hold an NRIC / TIN)
         $this->endpoint = $endpoint === null ? null : preg_replace('/[?#].*$/s', '', $endpoint);

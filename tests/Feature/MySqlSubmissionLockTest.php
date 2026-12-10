@@ -9,6 +9,7 @@ use Jiannius\Myinvois\MyinvoisServiceProvider;
 use Jiannius\Myinvois\Support\SubmissionLock;
 use Jiannius\Myinvois\Tests\Fixtures\Order;
 use Orchestra\Testbench\TestCase as Orchestra;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\Attributes\Test;
 
@@ -100,16 +101,18 @@ class MySqlSubmissionLockTest extends Orchestra
             $call();
         }
         catch (MyinvoisInFlightException $e) {
+            $this->addToAssertionCount(1);
+
             return $e;
         }
 
         $this->fail('Expected MyinvoisInFlightException.');
     }
 
-    protected function otherSession(string $first, string $second = '', string $expiresAt = '') : array
+    protected function otherSession(string $first, string $second = '', string $expiresAt = '', bool $sent = false) : array
     {
         $process = proc_open(
-            [PHP_BINARY, '-d', 'display_errors=stderr', __DIR__.'/../Fixtures/mysql_hold_row.php', $first, $second, $expiresAt],
+            [PHP_BINARY, '-d', 'display_errors=stderr', __DIR__.'/../Fixtures/mysql_hold_row.php', $first, $second, $expiresAt, $sent ? '1' : ''],
             [1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']],
             $pipes,
         );
@@ -127,6 +130,105 @@ class MySqlSubmissionLockTest extends Orchestra
         proc_close($process);
 
         return $result;
+    }
+
+    // ---- a caller whose transaction holds an old snapshot ----------------
+
+    /** What another process wrote on its own connection: a whole send, claim to release. */
+    protected function otherSend(Order $order) : void
+    {
+        config()->set('services.myinvois.lock_connection', 'mysql_other');
+        SubmissionLock::release([$order], false, SubmissionLock::acquire([$order], false));
+        config()->set('services.myinvois.lock_connection', null);
+    }
+
+    protected function beginWithSnapshot() : void
+    {
+        DB::beginTransaction();
+        DB::table('myinvois_submission_locks')->count();
+    }
+
+    public static function priorRows() : array
+    {
+        return ['first ever claim' => [false], 'existing row' => [true]];
+    }
+
+    #[Test]
+    #[DataProvider('priorRows')]
+    public function a_claim_that_waited_out_another_send_refuses_a_stale_snapshot(bool $existing) : void
+    {
+        if ($existing) {
+            $this->seedRows('a');
+            // so the other send's claimed_at / released_at are not the seeded second
+            sleep(1);
+        }
+
+        $this->beginWithSnapshot();
+        // the other session holds the row X-locked through its send, then commits it released
+        $session = $this->otherSession('a', sent: true);
+        $started = microtime(true);
+
+        $e = $this->expectInFlight(fn () => SubmissionLock::acquire([$this->order('a')], false));
+
+        $this->assertGreaterThan(0.5, microtime(true) - $started, 'it waited for the other session');
+        $this->assertSame([['type' => Order::class, 'id' => 'a']], $e->getParentReferences());
+        $this->assertSame('ok', $this->finish($session));
+        DB::rollBack();
+
+        // a new transaction sees that send, so assertSubmittable() can judge it
+        SubmissionLock::release([$this->order('a')], false, SubmissionLock::acquire([$this->order('a')], false));
+    }
+
+    #[Test]
+    #[DataProvider('priorRows')]
+    public function a_send_finished_since_the_snapshot_refuses_claim_and_ensure(bool $existing) : void
+    {
+        $order = $this->order('a');
+
+        if ($existing) {
+            $this->seedRows('a');
+            sleep(1);
+        }
+
+        $this->beginWithSnapshot();
+        $this->otherSend($order);
+
+        $this->expectInFlight(fn () => SubmissionLock::acquire([$order], false));
+        $this->expectInFlight(fn () => SubmissionLock::ensure([$order], false, 'job-owner'));
+    }
+
+    #[Test]
+    public function one_transaction_may_claim_the_same_parent_again() : void
+    {
+        $this->seedRows('m');
+        $this->beginWithSnapshot();
+        $parents = [$this->order('c'), $this->order('m')];
+
+        $owner = SubmissionLock::acquire($parents, false);
+        SubmissionLock::ensure($parents, false, $owner);
+        SubmissionLock::release($parents, false, $owner);
+
+        SubmissionLock::ensure($parents, false, $owner);
+        SubmissionLock::release($parents, false, $owner);
+
+        $next = SubmissionLock::acquire($parents, false);
+        SubmissionLock::release($parents, false, $next);
+
+        $this->assertNotSame($owner, $next);
+    }
+
+    #[Test]
+    public function a_visibly_held_parent_is_refused_without_taking_any_lock() : void
+    {
+        $this->seedRows('a', 'b');
+        config()->set('services.myinvois.lock_connection', 'mysql_other');
+        SubmissionLock::acquire([$this->order('b')], false);
+        config()->set('services.myinvois.lock_connection', null);
+
+        DB::beginTransaction();
+        $this->expectInFlight(fn () => SubmissionLock::acquire([$this->order('a'), $this->order('b')], false));
+
+        $this->assertSame([], $this->recordLocks());
     }
 
     #[Test]
@@ -220,10 +322,19 @@ class MySqlSubmissionLockTest extends Orchestra
 
         $this->expectInFlight(fn () => SubmissionLock::ensure([$free, $busy], false, 'job-owner'));
 
-        // inside a caller's transaction MySQL undoes only the timed-out statement, and the
-        // caller may carry on and commit
+        // inside a caller's transaction the original error reaches the caller (on a deadlock
+        // MySQL has already dropped its earlier writes). A lock-wait timeout undoes only its
+        // own statement, so a caller that carries on and commits must find nothing taken
         DB::beginTransaction();
-        $this->expectInFlight(fn () => SubmissionLock::acquire([$free, $busy], false));
+
+        try {
+            SubmissionLock::acquire([$free, $busy], false);
+            $this->fail('Expected the database error.');
+        }
+        catch (\PDOException $e) {
+            $this->assertStringContainsString('Lock wait timeout', $e->getMessage());
+        }
+
         DB::commit();
 
         $other->rollBack();

@@ -7,10 +7,13 @@ use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Exceptions;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Sleep;
+use Jiannius\Myinvois\Events\SubmissionAccepted;
+use Jiannius\Myinvois\Events\SubmissionFailed;
 use Jiannius\Myinvois\Exceptions\MyinvoisInFlightException;
 use Jiannius\Myinvois\Exceptions\MyinvoisUnavailableException;
 use Jiannius\Myinvois\Jobs\SubmitDocuments;
@@ -406,6 +409,103 @@ class SubmissionLockTest extends TestCase
         }
 
         $this->assertTrue($this->lockIsFree($order));
+    }
+
+    // ---- a release that throws -----------------------------------------
+
+    /** Make the statement that frees a mark fail on the connection. */
+    protected function breakRelease(?string $connection = null) : void
+    {
+        DB::connection($connection)->beforeExecuting(function (string $query) {
+            if (str_starts_with($query, 'update "myinvois_submission_locks" set "released_at"')) {
+                throw new \RuntimeException('release failed');
+            }
+        });
+    }
+
+    #[Test]
+    public function a_release_that_throws_after_acceptance_still_returns_the_rows() : void
+    {
+        Exceptions::fake();
+        $this->useSeparateLockConnection();
+        $this->answer('accepted');
+        $order = Order::create();
+        $this->breakRelease('locks');
+
+        $result = $this->myinvois()->forParents(['INV-0001' => $order])->submitDocuments([DocumentFixture::invoice()]);
+
+        $this->assertCount(1, $result['myinvois_documents']);
+        Exceptions::assertReported(fn (\RuntimeException $e) => $e->getMessage() === 'release failed');
+        $this->assertNull($this->row($order, connection: 'locks')->released_at, 'left to lapse');
+        $this->assertSame($this->at(300), $this->row($order, connection: 'locks')->expires_at);
+    }
+
+    #[Test]
+    public function a_queued_job_still_announces_acceptance_when_the_release_throws() : void
+    {
+        Exceptions::fake();
+        Event::fake([SubmissionAccepted::class, SubmissionFailed::class]);
+        $this->useSeparateLockConnection();
+        Queue::fake();
+        $this->answer('accepted');
+        Myinvois::queueSubmission([DocumentFixture::invoice()], ['INV-0001' => OrgOrder::create()]);
+        $job = Queue::pushed(SubmitDocuments::class)->first();
+        $job->withFakeQueueInteractions();
+        $this->breakRelease('locks');
+
+        $job->handle();
+
+        Event::assertDispatched(SubmissionAccepted::class);
+        Event::assertNotDispatched(SubmissionFailed::class);
+    }
+
+    #[Test]
+    public function a_release_that_throws_inside_a_transaction_is_rethrown() : void
+    {
+        $order = Order::create();
+        $owner = SubmissionLock::acquire([$order], false);
+        $this->breakRelease();
+        $this->assertGreaterThan(0, DB::transactionLevel());
+
+        $this->expectExceptionMessage('release failed');
+
+        SubmissionLock::release([$order], false, $owner);
+    }
+
+    // ---- a concurrency error while claiming ----------------------------
+
+    protected function deadlockOnClaim(?string $connection = null) : void
+    {
+        DB::connection($connection)->beforeExecuting(function (string $query) {
+            if (str_starts_with($query, 'insert into "myinvois_submission_locks"')) {
+                throw new \PDOException('Deadlock found when trying to get lock; try restarting transaction');
+            }
+        });
+    }
+
+    #[Test]
+    public function a_deadlock_inside_the_callers_transaction_is_not_turned_into_in_flight() : void
+    {
+        $order = Order::create();
+        $this->deadlockOnClaim();
+        $this->assertGreaterThan(0, DB::transactionLevel());
+
+        $this->expectException(\PDOException::class);
+
+        SubmissionLock::acquire([$order], false);
+    }
+
+    #[Test]
+    public function a_deadlock_outside_a_transaction_is_in_flight_with_its_cause() : void
+    {
+        $this->useSeparateLockConnection();
+        $order = Order::create();
+        $this->deadlockOnClaim('locks');
+
+        $e = $this->expectInFlight(fn () => SubmissionLock::acquire([$order], false));
+
+        $this->assertStringContainsString('try again', $e->getMessage());
+        $this->assertInstanceOf(\PDOException::class, $e->getPrevious());
     }
 
     // ---- lock_connection ------------------------------------------------

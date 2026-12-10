@@ -158,14 +158,29 @@ class SubmissionLock
     /**
      * Free the locks held by the owner. Locks held by anyone else are left alone.
      *
+     * A table release that fails outside a transaction is only reported, so it cannot turn a
+     * submission LHDN accepted into a failure: the mark lapses at its expiry. Inside a
+     * transaction it is thrown, as a deadlock there has already rolled the caller back.
+     *
      * @param  iterable<Model|array{type: string, id: mixed}>  $parents  models or references
      */
     public static function release(iterable $parents, bool $preprod, string $owner) : void
     {
         $parents = static::unique($parents, $preprod);
+        $durable = null;
 
-        if (static::durable()) SubmissionLockTable::release(static::references($parents), $preprod, $owner);
-        else static::forget(array_keys($parents), $owner);
+        try {
+            $durable = static::durable();
+
+            if ($durable) SubmissionLockTable::release(static::references($parents), $preprod, $owner);
+            else static::forget(array_keys($parents), $owner);
+        }
+        catch (\Throwable $e) {
+            // a cache lock fails as it always has
+            if ($durable === false || SubmissionLockTable::connection()->transactionLevel() > 0) throw $e;
+
+            report($e);
+        }
     }
 
     /**
