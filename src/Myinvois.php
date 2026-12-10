@@ -5,6 +5,7 @@ namespace Jiannius\Myinvois;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Response;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -308,11 +309,20 @@ class Myinvois
      * $context -- never a credential, key or token: the worker rebuilds the client from the
      * first parent via ResolvesMyinvoisClient.
      *
+     * With $owner (from claimSubmission()) the job is queued under that claim, which must
+     * still hold every parent -- unreleased and unexpired -- or MyinvoisInFlightException is
+     * thrown and nothing is sent, as the documents may have been built from stale data. The
+     * claim is extended to the queued hold. It can queue only once; claim again for another
+     * call. When this method throws, the claim stays yours (releaseSubmission()), for no
+     * longer than lock_seconds. The same holds when your transaction rolls back and the job
+     * is discarded with it, and that claim may then queue again. Without the lock table
+     * (migration 005) the claim is checked but cannot be extended.
+     *
      * @param  array<int, array>  $documents
      * @param  array<string, Model>  $parents
      * @param  array<string, scalar|array>  $context
      */
-    public static function queueSubmission(array $documents, array $parents, array $context = []) : void
+    public static function queueSubmission(array $documents, array $parents, array $context = [], ?string $owner = null) : void
     {
         $documents = array_values($documents);
 
@@ -338,15 +348,55 @@ class Myinvois
         $preprod = (bool) static::clientFor($models->first())->getSettings('preprod');
         // without the table the cache lock keeps its usual life, as before
         $marked = SubmissionLock::durable();
-        $owner = SubmissionLock::acquire($models, $preprod, $marked ? SubmitDocuments::HOLD_SECONDS : null);
+        $claimed = $owner !== null;
+        $used = null;
+
+        // The job's run marker is named after the owner token, so a second job under the same
+        // claim would find the first one's marker and silently never send. With the table,
+        // keep() holds that flag; without it, it is this cache entry.
+        if ($claimed && ! $marked) {
+            $store = Cache::store(config('services.myinvois.lock_store'));
+            $used = 'myinvois:submit-claim-used:'.$owner;
+
+            // has(): a store that keeps nothing refuses every add(), and must not block the queue
+            if (! $store->add($used, true, SubmitDocuments::SETTLED_SECONDS) && $store->has($used)) {
+                throw new MyinvoisInFlightException(
+                    'This claim has already queued a submission. Claim the documents again.',
+                    $models->map(fn ($parent) => ParentReference::make($parent))->values()->all(),
+                );
+            }
+        }
+        elseif (! $claimed) {
+            $owner = SubmissionLock::acquire($models, $preprod, $marked ? SubmitDocuments::HOLD_SECONDS : null);
+        }
+
+        // what happens to the lock when no job will run: ours is freed, a caller's claim is
+        // given back to them, cut to lock_seconds, and may queue again
+        $abandon = function () use ($models, $preprod, $owner, $claimed, $marked, $used) {
+            if (! $claimed) {
+                SubmissionLock::release($models, $preprod, $owner);
+
+                return;
+            }
+
+            if ($marked) SubmissionLock::unqueue($owner, $preprod);
+            else Cache::store(config('services.myinvois.lock_store'))->forget($used);
+
+            SubmissionLock::shorten($models, $preprod, $owner, null);
+        };
+
+        // outside the try: a refusal here has changed nothing, and the queued mark it found
+        // belongs to an earlier call, so there is nothing to give back
+        if ($claimed && $marked) SubmissionLock::keep($models, $preprod, $owner, SubmitDocuments::HOLD_SECONDS);
 
         try {
+            if ($claimed && ! $marked) SubmissionLock::keep($models, $preprod, $owner, SubmitDocuments::HOLD_SECONDS);
+
             // The job runs only after the surrounding transaction commits (afterCommit) and is
             // discarded when it rolls back: nothing would ever free the locks, and the caller
-            // could not queue the same documents again until they expire.
-            if (DB::transactionLevel() > 0) {
-                DB::afterRollBack(fn () => SubmissionLock::release($models, $preprod, $owner));
-            }
+            // could not queue the same documents again until they expire. (A caller's claim is
+            // only touched once the job is dispatched: see below.)
+            if (! $claimed && DB::transactionLevel() > 0) DB::afterRollBack($abandon);
 
             SubmissionLock::assertSubmittable($models, $preprod);
 
@@ -360,17 +410,119 @@ class Myinvois
             )
                 ->onConnection(config('services.myinvois.queue_connection'))
                 ->onQueue(config('services.myinvois.queue'));
+
+            // only once dispatched: a call that threw leaves the claim as the catch does
+            if ($claimed && DB::transactionLevel() > 0) DB::afterRollBack($abandon);
         }
         catch (\Throwable $e) {
             // a sync job that threw after its POST has already settled the lock (shortened
             // when LHDN may have the documents): leave it
-            if (! SubmitDocuments::postedInline($owner)) SubmissionLock::release($models, $preprod, $owner);
+            if (! SubmitDocuments::postedInline($owner)) $abandon();
 
             throw $e;
         }
         finally {
             SubmitDocuments::forgetInline($owner);
         }
+    }
+
+    /**
+     * Take the submission lock of the parents before reading the documents and building the
+     * payload, so nobody else can send or (with submissionHeld()) edit them meanwhile. All or
+     * nothing; returns the owner token for queueSubmission(owner:) or releaseSubmission().
+     *
+     * The lock lives lock_seconds, in the environment of the parents' client. It does not
+     * check what was submitted before: queueSubmission() does. $parents is what
+     * queueSubmission() takes; they must all resolve to the same client.
+     *
+     * @param  array<array-key, Model>  $parents
+     *
+     * @throws MyinvoisInFlightException when any lock is already held
+     */
+    public static function claimSubmission(array $parents) : string
+    {
+        $models = static::modelsOf($parents);
+
+        if (! $models) throw new \InvalidArgumentException('No parent models given');
+
+        static::assertSingleClient($models);
+
+        return SubmissionLock::acquire($models, (bool) static::clientFor($models[0])->getSettings('preprod'));
+    }
+
+    /**
+     * Free the parents a claim holds, e.g. those left out of queueSubmission(). Owner-checked.
+     *
+     * A parent already queued under this claim counts too: its job then sends nothing of its
+     * batch and fires SubmissionFailed. A run already past SubmissionLock::ensure() (just
+     * before it builds and sends) cannot be recalled, and ensure() takes the lock again if
+     * somebody else has claimed and freed the parent since this release. Without the lock
+     * table (migration 005) a queued job is NOT stopped.
+     *
+     * @param  array<array-key, Model>  $parents
+     */
+    public static function releaseSubmission(array $parents, string $owner) : void
+    {
+        $models = static::modelsOf($parents);
+
+        if (! $models) return;
+
+        SubmissionLock::release($models, (bool) static::clientFor($models[0])->getSettings('preprod'), $owner, SubmissionLock::RELEASED);
+    }
+
+    /**
+     * Whether a submission holds the parent's lock (one parent, or every parent of one save,
+     * which are then locked in the order claimers use). Pending submit attempts are separate:
+     * see hasPendingAttempt(), or HasMyinvoisDocument::isMyinvoisSendLocked() for both.
+     *
+     * Inside a transaction on the lock connection, a false answer holds until it ends: the
+     * row stays locked and a claim waits for it. It also answers true when the lock was used
+     * since this transaction read it, as what the transaction reads may miss that send.
+     * Outside one it is a plain read. Without the lock table it only reads the cache lock.
+     *
+     * $preprod defaults to the environment of each parent's client (clientFor()).
+     *
+     * @param  Model|array<array-key, Model>  $parent
+     */
+    public static function submissionHeld(Model|array $parent, ?bool $preprod = null) : bool
+    {
+        return collect(static::modelsOf($parent instanceof Model ? [$parent] : $parent))
+            // a model not saved yet has nothing to hold, and all would share one row
+            ->filter(fn ($model) => $model->getKey() !== null)
+            ->groupBy(fn ($model) => (int) ($preprod ?? (bool) static::clientFor($model)->getSettings('preprod')))
+            ->sortKeys()
+            ->contains(fn ($models, $environment) => SubmissionLock::guard($models, (bool) $environment));
+    }
+
+    /**
+     * Free the parent's submission lock whoever holds it: an admin "unlock" for a job that
+     * is lost (or was queued across a deploy without queue:restart). $meta (e.g. user_id,
+     * reason) is kept on the lock row with released_at. Returns false when nobody held it.
+     *
+     * A job still waiting to run, or to retry, then sends nothing. A run already past
+     * SubmissionLock::ensure() (building, signing, waiting for a token or in the POST) CANNOT
+     * be recalled. What then guards against a double send is the pending
+     * submit attempt, recorded just before the POST: the next submission of the parent looks
+     * LHDN up before sending anything. A run that has not reached its POST has no attempt
+     * yet, so only unlock a job you believe is lost.
+     *
+     * Without the lock table the cache lock is dropped, $meta is only logged, and a queued
+     * job is NOT stopped. Pending submit attempts are untouched (releasePendingAttempts()).
+     * $preprod defaults to the parent's client (clientFor()).
+     */
+    public static function releaseSubmissionLock(Model $parent, ?bool $preprod = null, array $meta = []) : bool
+    {
+        $preprod ??= (bool) static::clientFor($parent)->getSettings('preprod');
+
+        return SubmissionLock::releaseHeld($parent, $preprod, [...$meta, 'released_at' => now()->toIso8601String()]);
+    }
+
+    /**
+     * @return array<int, Model>
+     */
+    protected static function modelsOf(array $parents) : array
+    {
+        return array_values(array_filter($parents, fn ($parent) => $parent instanceof Model));
     }
 
     /**

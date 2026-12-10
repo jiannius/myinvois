@@ -3,6 +3,7 @@
 namespace Jiannius\Myinvois\Testing;
 
 use GuzzleHttp\Psr7\Response as Psr7Response;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Schema;
@@ -275,6 +276,20 @@ class MyinvoisFake extends Myinvois
     }
 
     // ---- assertions ----------------------------------------------------
+
+    /**
+     * The parent's submission lock is held (claimed, queued or in flight). It reads only, so
+     * asserting locks nothing. $preprod defaults to the parent's client (clientFor()).
+     */
+    public function assertSubmissionHeld(Model $parent, ?bool $preprod = null) : void
+    {
+        $preprod ??= (bool) static::clientFor($parent)->getSettings('preprod');
+
+        PHPUnit::assertTrue(
+            SubmissionLock::visiblyHeld([$parent], $preprod),
+            'Expected the submission lock of ['.$parent->getMorphClass().' '.$parent->getKey().'] to be held, but it was not.',
+        );
+    }
 
     public function assertSubmitted(?callable $callback = null) : void
     {
