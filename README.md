@@ -16,13 +16,13 @@ Host apps still on Laravel 12 should pin the `^0.1` release line — the `^1.0` 
 composer require jiannius/myinvois
 ```
 
-The package's service provider is auto-discovered via Laravel's package discovery — it also auto-loads the `myinvois_documents` migration. Just run:
+The package's service provider is auto-discovered via Laravel's package discovery — it also auto-loads its migrations. Just run:
 
 ```bash
 php artisan migrate
 ```
 
-The migration is idempotent (it short-circuits if `myinvois_documents` already exists), so it's safe even if you've already created the table by other means.
+The migrations are idempotent (each short-circuits if its table or column already exists), so it's safe even if you've already created a table by other means. Run `php artisan migrate` after every upgrade of the package too (see [Upgrading to the database lock](#upgrading-to-the-database-lock)).
 
 ## Configuration
 
@@ -64,8 +64,10 @@ Add a `myinvois` section to `config/services.php`:
     // Queued submission and status sync (all optional, see "Queued submission" below)
     'queue_connection' => env('MYINVOIS_QUEUE_CONNECTION'), // null = the app's default connection
     'queue' => env('MYINVOIS_QUEUE'),                       // null = the connection's default queue
-    'lock_store' => env('MYINVOIS_LOCK_STORE'),             // cache store for the in-flight lock; null = default store
-    'lock_seconds' => 300,                                  // lock TTL
+    'lock_seconds' => 300,                                  // in-flight lock life when nothing releases it (see "The in-flight lock")
+    'lock_connection' => env('MYINVOIS_LOCK_CONNECTION'),   // database connection of the lock table; null = default connection
+    'lock_store' => env('MYINVOIS_LOCK_STORE'),             // cache store for the jobs' markers and counters (and the lock until migrated); null = default store
+    'attempts_connection' => env('MYINVOIS_ATTEMPTS_CONNECTION'), // connection of the submit attempts; null = default connection
     'sync_schedule' => null,                                // null = off; 'hourly' or a cron expression to schedule myinvois:sync
     'sync_limit' => 100,                                    // max submissions checked per myinvois:sync run
     'lookup_pages' => 5,                                    // documents/recent pages (of 100) read by the recovery lookup; at most 12
@@ -208,7 +210,7 @@ Failures surface as typed exceptions under `Jiannius\Myinvois\Exceptions`. All e
 
 | Exception | Raised for |
 |---|---|
-| `MyinvoisInFlightException` | `forParents()` / `queueSubmission()` refused a parent: another submission holds its lock, or its latest submission is already `submitted` / `valid`. Raised before anything is sent. |
+| `MyinvoisInFlightException` | A parent was refused: another submission holds its [lock](#the-in-flight-lock), its latest submission is already `submitted` / `valid` (`forParents()` / `queueSubmission()`), or a claim cannot be used. Also thrown by `claimSubmission()` and `releasePendingAttempts()`. Raised before anything is sent. |
 | `MyinvoisPendingAttemptException` | A subclass of the above. An earlier submission of the parent may have reached LHDN unrecorded, and the lookup refused to resend it or restored it. See [Recovering a submission that wasn't recorded](#recovering-a-submission-that-wasnt-recorded). |
 | `MyinvoisUnavailableException` | Network failure or timeout (`getReason()` holds the connection error text with URL query strings stripped; the original exception is not chained), HTTP 5xx, HTTP 429 (`getRetryAfter()`), a 408 or 429 from the token endpoint, or a 200 from the token endpoint with no token. Transient: show "try again later". |
 | `MyinvoisAuthenticationException` | Any 4xx from the OAuth token endpoint except 408/429 (e.g. `invalid_client` becomes *"MyInvois rejected the API credentials…"*, and `unauthorized_client` with an on-behalf-of TIN set becomes *"…not authorised to act on behalf of taxpayer TIN … on the preprod/production environment…"*; see `getTokenErrorMessage`), or a 401 from an API call that is still a 401 after one retry with a fresh token. |
@@ -291,7 +293,7 @@ Myinvois::queueSubmission(
 
 - `parents` maps each **document number** to its model. For a consolidated document that parent owns every line's row; you may key each line by its `description` instead, as long as no other document of the batch uses that description (see [Consolidated submissions](#consolidated-submissions)). Every row must have a parent, otherwise `InvalidArgumentException` is thrown before anything happens.
 - All documents in one call must be submitted by the same client (the same org). The call compares each parent's resolved client id, on-behalf-of and environment and throws `InvalidArgumentException` on a mismatch, before anything is locked. Queue one call per org. `forParents()` enforces the same rule.
-- The call takes an in-flight lock on every parent, dispatches `Jobs\SubmitDocuments`, and returns immediately. It never contacts LHDN.
+- The call takes the [in-flight lock](#the-in-flight-lock) of every parent, dispatches `Jobs\SubmitDocuments`, and returns immediately. It never contacts LHDN. The job holds the lock until it has an outcome.
 - If a parent is already being submitted, or its latest submission in that environment is `submitted` or `valid`, it throws `MyinvoisInFlightException` straight away (`getParentReferences()` says which). `invalid` and `cancelled` parents can be submitted again.
 
 If you cannot queue but still want the parent link and the lock, use the synchronous opt-in: `app('myinvois')->forParents(['INV-1' => $invoice])->submitDocuments($docs)` stamps `parent_type` / `parent_id` when LHDN accepts and takes the same lock. Add `->withoutPolling()` to skip the inline poll (the rows stay `submitted` until the poll job or `myinvois:sync` resolves them).
@@ -313,11 +315,11 @@ The submission events carry `parents` (morph class + key, never models), `docume
 |---|---|
 | `rejected` | LHDN refused some or all documents in the POST. |
 | `invalid` | LHDN accepted, then marked the documents invalid after validating. `errors` are LHDN's reasons (the row's `getErrors()`), read from the document details: an INVALID outcome costs one extra `documents/{uuid}/details` call per document (a consolidated e-invoice's rows share one). If that call fails or is rate limited the event still fires, with `errors` empty. |
-| `in_flight` | Another submission holds the lock, or the parent is already `submitted` / `valid`. |
+| `in_flight` | Another submission holds the lock, used the document after this one was queued, or the parent is already `submitted` / `valid`. |
 | `pending` | An earlier attempt may have reached LHDN unrecorded, and the lookup refused to resend: several live matches, or MyInvois still could not be checked after three retries (the job waits out "still checking" by itself). `errors` says which. Nothing was sent. See [Recovering a submission that wasn't recorded](#recovering-a-submission-that-wasnt-recorded). |
 | `unavailable` | LHDN or its token endpoint stayed down through every retry. Nothing was sent. |
 | `environment` | The client resolved on the worker is not the environment the job was queued for. Submit again. |
-| `error` | Non-retryable: rejected credentials, a permission error, a deleted parent, a bug. |
+| `error` | Non-retryable: rejected credentials, a permission error, a deleted parent, a lock released by the app or by hand after the job was queued, a bug. |
 | `ambiguous` | A timeout or 5xx on the POST. LHDN may or may not have the documents. See below. |
 
 ```php
@@ -328,20 +330,104 @@ Event::listen(SubmissionFailed::class, function (SubmissionFailed $event) {
 
 ### How the jobs behave
 
-- **Retries** happen only when LHDN definitely did not receive the request: a failed token request or a 429. The job waits `Retry-After` when LHDN gives one, otherwise 30s, 60s, 120s, up to three retries, then fires `SubmissionFailed` (`unavailable`).
-- **After an ambiguous failure** (a timeout or 5xx on the submission POST) the job does **not** retry and the lock stays until its TTL (`lock_seconds`, default 300). The submit attempt stays pending, so the next submission looks the document up on LHDN first (see [Recovering a submission that wasn't recorded](#recovering-a-submission-that-wasnt-recorded)): the user simply resubmits once the lock expires.
+- **Retries** happen only when LHDN definitely did not receive the request: a failed token request or a 429. The job waits `Retry-After` when LHDN gives one, otherwise 30s, 60s, 120s, up to three retries, then fires `SubmissionFailed` (`unavailable`). The job holds the parents' lock across its retries.
+- **The `sync` queue driver** (and `deferred` / `background`, which run the job the same way) cannot run a released job again. A send that would retry (a token failure, a 429, the rate limiter, a pending attempt still being checked) is **dropped without an event**; its lock is freed. Use a real queue connection.
+- **After an ambiguous failure** (a timeout or 5xx on the submission POST) the job does **not** retry and the lock is cut to `lock_seconds` (default 300) from then. The submit attempt stays pending, so the next submission looks the document up on LHDN first (see [Recovering a submission that wasn't recorded](#recovering-a-submission-that-wasnt-recorded)): the user simply resubmits once the lock expires.
 - **Unhandled errors**: a failure while resolving the client is reported and announced as `SubmissionFailed` (`error`), with the lock freed. A listener that throws is reported (`report()`) and cannot stop the submission, the saving of rows or the poll. As a last net each job stops after three unhandled exceptions, waiting 30s, 60s, 120s between them.
-- **Redelivery**: set the queue connection's `retry_after` **above** the submit job's timeout (120 seconds; Laravel's default of 90 is too low). The job keeps a run marker per submission (`claimed`, then `posting` right before the request leaves, then `accepted` once the rows are saved, then `done`). Each run writes its own id into the `claimed` marker, and right before the request leaves it checks (atomically) that the marker is still its own. A copy delivered again after a worker died *before* the request was sent takes the marker over and submits normally; if the first copy was only slow, it finds the marker is no longer its own before its request and stands down, so one submission is posted once, and releases its job (150 seconds) instead of finishing it, so the queue re-checks later in case the other copy died before it posted. (The lock check does not do this: both copies hold the same lock token.) After a worker died *while posting*, the copy does not post: it fires `SubmissionFailed` (`ambiguous`) and keeps the lock until its TTL, so check LHDN before resubmitting. After it died once LHDN had accepted and the rows were saved, the copy dispatches the status poll and fires `SubmissionAccepted`. After a finished run a redelivery does nothing. An exception that escapes the job before the request leaves the retry free to run. In a rare overlap (a copy that was slow, then a worker that died after LHDN accepted) the app can receive `SubmissionFailed` (`ambiguous`) and then `SubmissionAccepted` for the same documents: treat `SubmissionAccepted` and `SubmissionSucceeded` as authoritative.
-- **Nested transactions**: `queueSubmission()` frees its locks if the surrounding transaction rolls back. If it runs inside a nested transaction that commits and an outer transaction then rolls back, Laravel discards the rollback callback, so the lock only lapses at its TTL (`lock_seconds`, default 300). There is no cheap fix: queue the submission after the outermost transaction commits.
-- **Transactions**: both jobs run only after the open database transaction commits (`afterCommit`). If you call `queueSubmission()` inside a transaction that then rolls back, the job is discarded and the package frees the locks it took, so you can queue the same documents again.
+- **Redelivery**: set the queue connection's `retry_after` **above** the submit job's timeout (120 seconds; Laravel's default of 90 is too low). The job keeps a run marker per submission (`claimed`, then `posting` right before the request leaves, then `accepted` once the rows are saved, then `done`). Each run writes its own id into the `claimed` marker, and right before the request leaves it checks (atomically) that the marker is still its own. A copy delivered again after a worker died *before* the request was sent takes the marker over and submits normally; if the first copy was only slow, it finds the marker is no longer its own before its request and stands down, so one submission is posted once, and releases its job (150 seconds) instead of finishing it, so the queue re-checks later in case the other copy died before it posted. (The lock check does not do this: both copies hold the same lock token.) After a worker died *while posting*, the copy does not post: it fires `SubmissionFailed` (`ambiguous`) and keeps the lock for at most `lock_seconds` more, so check LHDN before resubmitting. After it died once LHDN had accepted and the rows were saved, the copy dispatches the status poll and fires `SubmissionAccepted`. After a finished run a redelivery does nothing; with the lock table that also holds after a `cache:clear`. An exception that escapes the job before the request leaves the retry free to run. In a rare overlap (a copy that was slow, then a worker that died after LHDN accepted) the app can receive `SubmissionFailed` (`ambiguous`) and then `SubmissionAccepted` for the same documents: treat `SubmissionAccepted` and `SubmissionSucceeded` as authoritative.
+- **Transactions**: both jobs run only after the open database transaction commits (`afterCommit`). If you call `queueSubmission()` inside a transaction that rolls back, the job is discarded and the lock is undone or freed, so you can queue the same documents again (see [Inside your own transaction](#inside-your-own-transaction)).
 - **Rate limits**: a job never sleeps. When the package's rate limiter is capped it `release()`s itself for the time left.
 - **Polling**: once LHDN accepts, `Jobs\PollSubmission` asks for the verdict after 0, 10, 20, 40, 60, 120, 300 and 600 seconds (about 19 minutes), and stops when every row is final. Anything still `submitted` after that is left to the sweep. If the poll job gave up and the sweep resolves the rows later, `DocumentStatusChanged` still fires, but `SubmissionSucceeded` / `SubmissionFailed (invalid)` do not.
-- **Payload**: the flat documents, parent references, the preprod flag, the lock token and your `context`. `SubmitDocuments` is `ShouldBeEncrypted` (so `APP_KEY` must be set on the app). No key, certificate, secret or token is ever serialised.
+- **Payload**: the flat documents, parent references, the preprod flag, the lock token (and whether the lock was written to the table) and your `context`. `SubmitDocuments` is `ShouldBeEncrypted` (so `APP_KEY` must be set on the app). No key, certificate, secret or token is ever serialised.
 - Point the jobs at a specific queue with `queue_connection` / `queue`, for example the `database` connection and the `default` queue.
 
 ### The in-flight lock
 
-One cache lock per parent and environment (`myinvois:submit:{prod|preprod}:{morph class}:{id}`), so the same document cannot reach LHDN twice at once. No migration, no extra `Status` case. A consolidated submission takes the locks of all its parents, all or nothing. Use a shared store (Redis, database, ...) on a multi-server setup: set `lock_store` if your default cache store is per-server. The lock is released as soon as the rows are written or a rejection is known, and kept until its TTL after an ambiguous failure.
+One lock per parent and environment, so the same document cannot reach LHDN twice at once. A consolidated submission or a batch takes the locks of all its parents, all or nothing. No new `Status` case.
+
+The lock is a row in `myinvois_submission_locks` (migration 005), so `cache:clear` does not free it. It uses your default database connection; set `services.myinvois.lock_connection` to put it on another connection to the same database. Rows are **never deleted**: the table holds one row per parent and environment ever locked or guarded, plus one per claim that queued.
+
+| Who holds it | Until |
+|---|---|
+| `submitDocuments()` with `forParents()` | The rows are written, or a definite failure. |
+| `queueSubmission()` | The job has an outcome: accepted, rejected, failed or given up, including while it waits to retry. It is free (see the next row for the exception) before `SubmissionAccepted` / `SubmissionFailed` fires. If the job is lost, it expires about 67 minutes after dispatch. |
+| After a failure that may have reached LHDN (timeout, 5xx, 408, a job stopped mid-send) | `lock_seconds` from then at most. The [pending submit attempt](#recovering-a-submission-that-wasnt-recorded) is the guard after that. |
+| `claimSubmission()` | `lock_seconds`, unless you queue or release it first. |
+
+`lock_seconds` (default 300) is how long a lock lives when nothing releases it. The 67 minutes of a queued send is fixed (one hour of retries, 120 seconds of running, 5 minutes of slack).
+
+#### Claim before you read the documents
+
+If you read your records and build the payload first, someone can edit or send them in between. Claim first, then build:
+
+```php
+$parents = ['INV-1' => $first, 'INV-2' => $second];
+
+$token = Myinvois::claimSubmission($parents);      // all or nothing; MyinvoisInFlightException if one is held
+
+try {
+    [$documents, $linked] = $this->buildDocuments($parents);   // read and build while nobody else can send
+
+    // free the ones you decided to leave out
+    Myinvois::releaseSubmission(array_diff_key($parents, $linked), $token);
+
+    Myinvois::queueSubmission($documents, $linked, owner: $token);
+}
+catch (\Throwable $e) {
+    Myinvois::releaseSubmission($parents, $token);  // nothing was queued
+    throw $e;
+}
+```
+
+- `queueSubmission(..., owner: $token)` throws `MyinvoisInFlightException` when the claim no longer holds every parent (lapsed, released, or not claimed). Claim again and rebuild.
+- **A claim queues only one batch.** A second `queueSubmission()` with the same token is refused. Do not release the token in a handler for that second call: it would free the first job's lock, and the job would then send nothing.
+- When the first `queueSubmission()` under a claim throws, nothing was queued and the claim is still yours, for `lock_seconds` at most: release it. If your transaction rolls back and takes the job with it, the claim may queue again.
+- `claimSubmission()` does not check what was submitted before; `queueSubmission()` does. All parents must resolve to the same client.
+- `releaseSubmission($parents, $token)` only frees what that token holds. Releasing a parent already queued under it stops the job: it sends nothing of its batch and fires `SubmissionFailed`. A run already past its lock check cannot be recalled.
+
+#### Guarding edits and voids
+
+Use **one** check before an edit or a void, inside the transaction that saves the change:
+
+```php
+DB::transaction(function () use ($invoice) {
+    abort_if($invoice->isMyinvoisSendLocked(), 409, 'This invoice is being sent to MyInvois.');
+
+    $invoice->update([...]);
+});
+```
+
+- `$model->isMyinvoisSendLocked()` is true while the lock is held **or** a submit attempt is pending. `isMyinvoisSubmissionHeld()` and `hasPendingMyinvoisAttempt()` answer them separately, if you word the two messages differently. All take `?bool $preprod`; the default is the environment of the parent's client.
+- `Myinvois::submissionHeld($parent)` is the lock alone. Pass **several parents in one call** when one save touches several (`submissionHeld([$a, $b])`): true when any is held.
+- Inside a transaction (on the lock connection), a `false` answer holds until it ends: the parent's row stays locked and a claim waits for it. **Keep that transaction short**; a claim waiting past the database's lock-wait timeout is refused. It also answers `true` when the lock was used since your transaction read it.
+- Outside a transaction it is a plain read, which can be out of date by the time you save. With `lock_connection` set, your transaction is not on the lock connection, so it is a plain read there too and does not hold off a claim.
+
+#### Inside your own transaction
+
+`claimSubmission()`, `queueSubmission()` and a send with `forParents()` can run inside your database transaction. On the default connection the lock is then rolled back with it. Note:
+
+- Other requests see the lock only after you commit; one that wants the same document waits for your transaction.
+- The send is refused (`MyinvoisInFlightException`) if another request used the document since your transaction began (MySQL `REPEATABLE READ` would show you stale rows). Start a new transaction and try again.
+- A deadlock or lock-wait timeout inside your transaction is thrown as the database's own error, not `MyinvoisInFlightException`.
+- **A synchronous send** (`submitDocuments()`) holds the row for the whole HTTP call, so avoid it. If you must, set `services.myinvois.attempts_connection` to a second connection to the same database. Otherwise a rollback after a timeout or 5xx erases the pending attempt, the guard that stops a blind resend. The package puts the lock back after a rollback, but a request already waiting for it can get in first, and it cannot when an inner transaction committed before an outer one rolled back. `lock_connection` keeps the lock itself through a rollback, but only for `lock_seconds`, and does not keep the attempt.
+- With a separate `lock_connection`, the lock commits at once. `queueSubmission()` frees it if your transaction rolls back, except when a nested transaction committed and an outer one then rolls back (Laravel drops the callback): it then stays until it expires, about 67 minutes.
+
+#### Unlocking by hand
+
+```php
+$freed = Myinvois::releaseSubmissionLock($invoice, meta: ['user_id' => auth()->id(), 'reason' => 'Job lost']);
+```
+
+An admin action for a job that is lost. It frees the parent's lock whoever holds it, keeps `$meta` and `released_at` on the row, and returns `false` when nobody held it. A job still waiting to run, or to retry, then sends nothing. A run already past its lock check (building, signing, waiting for a token, posting) **cannot be recalled**, and one that has not reached its POST has no pending attempt to guard against a second send: unlock only a job you believe is lost. Pending submit attempts are not touched (`releasePendingAttempts()`).
+
+#### Upgrading to the database lock
+
+1. `php artisan migrate`
+2. `php artisan queue:restart`, **after** the migration. A worker still running the old code never frees the lock of a job queued by the new code, so that document stays locked until it expires (about 67 minutes), or until you unlock it by hand.
+
+Until the migration has run, a warning is logged and the lock lives in the cache (`lock_store`; use a shared store on a multi-server setup). That fallback is weaker: `cache:clear` frees it, a queued send is not held for its whole life (it is freed between retries, and lives `lock_seconds`), a claim cannot be extended, neither `releaseSubmission()` nor `releaseSubmissionLock()` stops a queued job, and `$meta` is only logged.
+
+The table lock is tested on SQLite and MySQL 8. It has not been run on PostgreSQL.
 
 ### Recovering a submission that wasn't recorded
 
@@ -374,7 +460,7 @@ If the queued job restored part of a batch and must retry the rest (a 429 on the
 
 The queued job waits instead of failing: on `still_checking` it releases itself until the attempt is 10 minutes old, and on `lookup_failed` it retries after 30, 60 and 120 seconds. Only `multiple_matches`, or a lookup still failing after those retries, fires `SubmissionFailed` with reason `pending`.
 
-**Ask before editing.** `Myinvois::hasPendingAttempt($parent)` (or `$parent->hasPendingMyinvoisAttempt()` from the trait) is `true` while an attempt is pending in the parent's environment. Lock edits and voids meanwhile: the next submission resolves it.
+**Ask before editing.** `Myinvois::hasPendingAttempt($parent)` (or `$parent->hasPendingMyinvoisAttempt()` from the trait) is `true` while an attempt is pending in the parent's environment. Lock edits and voids meanwhile: the next submission resolves it. `$parent->isMyinvoisSendLocked()` covers this and the lock together (see [Guarding edits and voids](#guarding-edits-and-voids)).
 
 **Release by hand.** Some attempts can never settle by resubmitting: more documents in the window than the lookup reads, an attempt older than LHDN's `documents/recent` window (31 days), several live copies past the 72-hour cancel window, or a document your own validation now refuses. Offer an admin "mark as checked" action, used after a person checked the MyInvois portal:
 
@@ -385,15 +471,15 @@ $count = Myinvois::releasePendingAttempts($parent, meta: ['user_id' => auth()->i
 
 - Closes every pending attempt of the parent in its environment (`$preprod` defaults to the parent's client, like `hasPendingAttempt()`) with outcome `released`, and returns how many. `hasPendingAttempt()` is then false.
 - `$meta` is stored with a `released_at` timestamp (a reserved key) in the attempt's `meta` column. Run migration 004: without the column the attempts are still closed, and the meta is only logged as a warning.
-- It takes the parent's submission lock for the moment of the release, so a submission in flight, or the lock kept after an ambiguous failure (until `lock_seconds`), refuses it with `MyinvoisInFlightException`.
+- It takes the parent's submission lock for the moment of the release, so a submission in flight, a queued one that has no outcome yet (including while it waits out this attempt), or the lock kept after an ambiguous failure (`lock_seconds`) refuses it with `MyinvoisInFlightException`.
 - The next submission POSTs straight away, with no lookup and with the document's own issue time (a released attempt never lends its issue time the way a `not_found` one does; if you pin `issued_at` yourself, that is what is sent).
 - Nothing is cancelled or asked of MyInvois, and with a fresh issue time DV302 cannot catch a copy. So release only once the portal shows the document is not there (or was cancelled): if it was accepted after all, a resend creates a second live e-invoice, and the package has no way to record the portal's copy for you.
-- A queued submission that is waiting out the pending attempt (and so has no lock at that moment) waits up to 2 seconds for the release to finish rather than failing as in flight. A submission that outlived its lock never overwrites a release: attempts are only closed while still pending.
+- A submission that finds the lock taken only for the moment of a release waits up to 2 seconds for it rather than failing as in flight. A submission that outlived its lock never overwrites a release: attempts are only closed while still pending.
 
 Notes:
 
 - A plain `submitDocuments()` without parents records no attempt.
-- Don't call `submitDocuments()` inside a database transaction you might roll back: the attempt row would roll back with it. If you must, set `services.myinvois.attempts_connection` to a second connection to the same database, so attempts are written outside your transaction.
+- Don't call `submitDocuments()` inside a database transaction you might roll back: the attempt row would roll back with it. If you must, set `services.myinvois.attempts_connection` (see [Inside your own transaction](#inside-your-own-transaction)).
 - `MyinvoisFake` records no attempts (it cannot time out).
 - The lookup and the DV302 safety net were confirmed on LHDN preprod on 2026-11-10; see `docs/lhdn-references.md` for what was and wasn't exercised.
 
@@ -435,7 +521,9 @@ Queue::pushed(PollSubmission::class)->first()->withFakeQueueInteractions()->hand
 Event::assertDispatched(SubmissionSucceeded::class);
 ```
 
-The fake honours `forParents()` (rows are stamped and the same lock applies) and records submissions for `assertSubmitted()`, `assertDocumentSubmitted($number)` and friends. `assertSingleClient()` cannot detect parents that resolve to different clients under the fake (every parent is configured on the one shared fake instance), so test that rule with the real class. The fake cannot simulate HTTP failures; for those use `Http::fake()` against the real class, as the package's own tests do.
+The fake honours `forParents()` (rows are stamped and the same lock applies) and records submissions for `assertSubmitted()`, `assertDocumentSubmitted($number)` and friends. `claimSubmission()`, `queueSubmission()` and the lock checks work as they do for real, and `$fake->assertSubmissionHeld($parent)` asserts that a parent's lock is held (for example after `queueSubmission()` under `Queue::fake()`). `assertSingleClient()` cannot detect parents that resolve to different clients under the fake (every parent is configured on the one shared fake instance), so test that rule with the real class. The fake cannot simulate HTTP failures; for those use `Http::fake()` against the real class, as the package's own tests do.
+
+Working on the package itself: `composer test` runs on SQLite and skips the `mysql` group. Run that group by hand against an **empty throwaway** MySQL 8 database, with a user that can read `performance_schema.data_locks`: `DB_CONNECTION=mysql DB_HOST=127.0.0.1 DB_DATABASE=<throwaway> DB_USERNAME=root DB_PASSWORD= vendor/bin/phpunit --group mysql`.
 
 ## Document shape
 
@@ -667,7 +755,9 @@ The trait adds:
 - `preprodMyinvoisDocuments()` — `MorphMany` for preprod docs
 - `latestMyinvoisDocument()` / `preprodLatestMyinvoisDocument()` — `MorphOne` to the latest row within its own environment (production: `is_preprod` false or null; preprod: true), so a newer row from the other environment never hides it
 - `isSubmittedToMyinvois($submitted = true, $preprod = false)` — boolean check
-- `hasPendingMyinvoisAttempt(?bool $preprod = null)` — an earlier submission may have reached LHDN unrecorded; lock edits and voids while true
+- `isMyinvoisSendLocked(?bool $preprod = null)` — the one guard before an edit or a void: a submission is queued or in flight, or one is pending (see [Guarding edits and voids](#guarding-edits-and-voids))
+- `isMyinvoisSubmissionHeld(?bool $preprod = null)` — the lock alone
+- `hasPendingMyinvoisAttempt(?bool $preprod = null)` — an earlier submission may have reached LHDN unrecorded
 - `releasePendingMyinvoisAttempts(?bool $preprod = null, array $meta = [])` — close those attempts by hand after checking the MyInvois portal; returns the count
 - `getMyinvoisValidationLink($preprod = false)` — share URL on the MyInvois portal
 - `getMyinvoisQrCode($preprod = false)` — data-URI PNG of the QR for the validation link
