@@ -381,7 +381,7 @@ catch (\Throwable $e) {
 
 - `queueSubmission(..., owner: $token)` throws `MyinvoisInFlightException` when the claim no longer holds every parent (lapsed, released, or not claimed). Claim again and rebuild.
 - **A claim queues only one batch.** A second `queueSubmission()` with the same token is refused. Do not release the token in a handler for that second call: it would free the first job's lock, and the job would then send nothing.
-- When the first `queueSubmission()` under a claim throws, nothing was queued and the claim is still yours, for `lock_seconds` at most: release it. If your transaction rolls back and takes the job with it, the claim may queue again.
+- When the first `queueSubmission()` under a claim throws, nothing was queued and the claim is still yours, for `lock_seconds` at most: release it. If your transaction rolls back and takes the job with it, the claim may queue again if you claimed outside that transaction (or on a separate `services.myinvois.lock_connection`); otherwise claim again.
 - `claimSubmission()` does not check what was submitted before; `queueSubmission()` does. All parents must resolve to the same client.
 - `releaseSubmission($parents, $token)` only frees what that token holds. Releasing a parent already queued under it stops the job: it sends nothing of its batch and fires `SubmissionFailed`. A run already past its lock check cannot be recalled.
 
